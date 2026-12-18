@@ -1,0 +1,776 @@
+package com.benchscope
+
+import android.Manifest
+import android.content.ContentValues
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.graphics.RectF
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.display.DisplayManager
+import android.os.Bundle
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.util.Size
+import android.view.Display
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.Surface
+import android.view.View
+import android.view.WindowManager
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.SeekBar
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.MeteringPoint
+import androidx.camera.core.Preview
+import androidx.camera.core.UseCase
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+@OptIn(ExperimentalCamera2Interop::class)
+class MainActivity : AppCompatActivity() {
+
+    /** A selectable camera: either a logical camera ("Auto") or one physical lens pinned inside it. */
+    data class LensOption(
+        val label: String,
+        val short: String,
+        val cameraId: String,
+        val physicalId: String?,
+        val minFocusDiopters: Float
+    )
+
+    // ---- views ----
+    private lateinit var stage: FrameLayout
+    private lateinit var previewView: PreviewView
+    private lateinit var thumbView: ImageView
+    private lateinit var freezeView: ImageView
+    private lateinit var overlay: OverlayView
+    private lateinit var monitorBadge: TextView
+    private lateinit var statusText: TextView
+    private lateinit var lensSpinner: Spinner
+    private lateinit var zoomLabel: TextView
+    private lateinit var zoomSeek: SeekBar
+    private lateinit var focusLabel: TextView
+    private lateinit var mfSwitch: SwitchCompat
+    private lateinit var focusSeek: SeekBar
+    private lateinit var evLabel: TextView
+    private lateinit var evSeek: SeekBar
+    private lateinit var aeLockSwitch: SwitchCompat
+    private lateinit var torchBtn: Button
+    private lateinit var overlayBtn: Button
+    private lateinit var rotateBtn: Button
+    private lateinit var mirrorBtn: Button
+    private lateinit var freezeBtn: Button
+    private lateinit var monitorSwitch: SwitchCompat
+    private lateinit var hudSwitch: SwitchCompat
+
+    // ---- camera ----
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var camera: Camera? = null
+    private var preview: Preview? = null
+    private var capture: ImageCapture? = null
+    private var analysis: ImageAnalysis? = null
+    private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private var lenses: List<LensOption> = emptyList()
+    private var selectedLens = 0
+
+    // ---- state ----
+    private val prefs by lazy { getSharedPreferences("benchscope", MODE_PRIVATE) }
+    private var zoomMin = 1f
+    private var zoomMax = 1f
+    private var zoomDragging = false
+    private var manualFocus = false
+    private var focusDiopters = 0f
+    private var minFocusDiopters = 0f
+    private var aeLock = false
+    private var torch = false
+    private var rotation = 0          // 0, 90, 180, 270
+    private var mirrored = false
+    private var frozen = false
+    private var lastThumbAspect = 16f / 9f
+    @Volatile private var lastThumbAt = 0L
+
+    // ---- external display ----
+    private lateinit var displayManager: DisplayManager
+    private var presentation: MonitorPresentation? = null
+
+    private val permissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) startCamera() else toast("Camera permission is required")
+        }
+
+    // =====================================================================
+    // Lifecycle
+    // =====================================================================
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        displayManager = getSystemService(DisplayManager::class.java)
+
+        bindViews()
+        loadPrefs()
+        wireControls()
+        refreshButtons()
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+            == PackageManager.PERMISSION_GRANTED
+        ) startCamera() else permissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        displayManager.registerDisplayListener(displayListener, null)
+        updatePresentation()
+    }
+
+    override fun onStop() {
+        displayManager.unregisterDisplayListener(displayListener)
+        closePresentation()
+        savePrefs()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        analysisExecutor.shutdown()
+        super.onDestroy()
+    }
+
+    private fun bindViews() {
+        stage = findViewById(R.id.stage)
+        previewView = findViewById(R.id.previewView)
+        thumbView = findViewById(R.id.thumbView)
+        freezeView = findViewById(R.id.freezeView)
+        overlay = findViewById(R.id.overlay)
+        monitorBadge = findViewById(R.id.monitorBadge)
+        statusText = findViewById(R.id.statusText)
+        lensSpinner = findViewById(R.id.lensSpinner)
+        zoomLabel = findViewById(R.id.zoomLabel)
+        zoomSeek = findViewById(R.id.zoomSeek)
+        focusLabel = findViewById(R.id.focusLabel)
+        mfSwitch = findViewById(R.id.mfSwitch)
+        focusSeek = findViewById(R.id.focusSeek)
+        evLabel = findViewById(R.id.evLabel)
+        evSeek = findViewById(R.id.evSeek)
+        aeLockSwitch = findViewById(R.id.aeLockSwitch)
+        torchBtn = findViewById(R.id.torchBtn)
+        overlayBtn = findViewById(R.id.overlayBtn)
+        rotateBtn = findViewById(R.id.rotateBtn)
+        mirrorBtn = findViewById(R.id.mirrorBtn)
+        freezeBtn = findViewById(R.id.freezeBtn)
+        monitorSwitch = findViewById(R.id.monitorSwitch)
+        hudSwitch = findViewById(R.id.hudSwitch)
+
+        previewView.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
+        stage.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyTransforms() }
+    }
+
+    private fun loadPrefs() {
+        selectedLens = prefs.getInt("lens", 0)
+        rotation = prefs.getInt("rotation", 0)
+        mirrored = prefs.getBoolean("mirror", false)
+        overlay.mode = OverlayView.Mode.values()[prefs.getInt("overlay", 1).coerceIn(0, 2)]
+        focusDiopters = prefs.getFloat("focus", 0f)
+        monitorSwitch.isChecked = prefs.getBoolean("monitor", true)
+        hudSwitch.isChecked = prefs.getBoolean("hud", true)
+    }
+
+    private fun savePrefs() {
+        prefs.edit()
+            .putInt("lens", selectedLens)
+            .putInt("rotation", rotation)
+            .putBoolean("mirror", mirrored)
+            .putInt("overlay", overlay.mode.ordinal)
+            .putFloat("focus", focusDiopters)
+            .putFloat("zoom", camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: 5f)
+            .putBoolean("monitor", monitorSwitch.isChecked)
+            .putBoolean("hud", hudSwitch.isChecked)
+            .apply()
+    }
+
+    // =====================================================================
+    // Camera setup
+    // =====================================================================
+
+    private fun startCamera() {
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            val provider = future.get()
+            cameraProvider = provider
+            lenses = buildLensList(provider)
+            if (lenses.isEmpty()) { toast("No rear camera found"); return@addListener }
+            selectedLens = selectedLens.coerceIn(0, lenses.size - 1)
+            val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, lenses.map { it.label })
+            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            lensSpinner.adapter = adapter
+            lensSpinner.setSelection(selectedLens, false)
+            lensSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    if (pos != selectedLens) { selectedLens = pos; bindCamera(resetZoom = false) }
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) = Unit
+            }
+            bindCamera(resetZoom = true)
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    /**
+     * Lists every rear logical camera, plus each physical lens behind it (if the phone
+     * exposes them to third-party apps). "Auto" lets the phone pick the lens for the
+     * zoom level; a pinned lens forces e.g. the 5x periscope to stay active.
+     */
+    private fun buildLensList(provider: ProcessCameraProvider): List<LensOption> {
+        val cm = getSystemService(CameraManager::class.java)
+        val out = mutableListOf<LensOption>()
+        for (info in provider.availableCameraInfos) {
+            val id = Camera2CameraInfo.from(info).cameraId
+            val ch = runCatching { cm.getCameraCharacteristics(id) }.getOrNull() ?: continue
+            if (ch.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+            val minF = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            out += LensOption("Auto · camera $id${closest(minF)}", "Auto", id, null, minF)
+
+            val physical = ch.physicalCameraIds.mapNotNull { pid ->
+                runCatching { pid to cm.getCameraCharacteristics(pid) }.getOrNull()
+            }.sortedBy { (_, pc) -> focal(pc) }
+            for ((pid, pc) in physical) {
+                val pMin = pc.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                val f = focal(pc)
+                out += LensOption(
+                    "Pin lens $pid · f %.1f mm%s".format(f, closest(pMin)),
+                    "Lens $pid", id, pid, pMin
+                )
+            }
+        }
+        return out
+    }
+
+    private fun focal(ch: CameraCharacteristics): Float =
+        ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
+
+    private fun closest(diopters: Float) =
+        if (diopters > 0f) " · closest ≈ ${(100f / diopters).roundToInt()} cm" else " · fixed focus"
+
+    private fun bindCamera(resetZoom: Boolean) {
+        val provider = cameraProvider ?: return
+        val lens = lenses.getOrNull(selectedLens) ?: return
+        val keepZoom = if (resetZoom) prefs.getFloat("zoom", 5f)
+            else camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: 5f
+        provider.unbindAll()
+        camera = null
+
+        val targetRotation = previewView.display?.rotation ?: Surface.ROTATION_90
+        val wide = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+            .build()
+        val small = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(
+                ResolutionStrategy(Size(640, 360), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+            ).build()
+
+        val pb = Preview.Builder().setResolutionSelector(wide).setTargetRotation(targetRotation)
+        val cb = ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setResolutionSelector(wide)
+            .setTargetRotation(targetRotation)
+        val ab = ImageAnalysis.Builder()
+            .setResolutionSelector(small)
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .setTargetRotation(targetRotation)
+        lens.physicalId?.let { pid ->
+            Camera2Interop.Extender(pb).setPhysicalCameraId(pid)
+            Camera2Interop.Extender(cb).setPhysicalCameraId(pid)
+            Camera2Interop.Extender(ab).setPhysicalCameraId(pid)
+        }
+        preview = pb.build()
+        capture = cb.build()
+        analysis = ab.build()
+        attachPreviewTarget()
+
+        val selector = CameraSelector.Builder()
+            .addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == lens.cameraId } }
+            .build()
+
+        val attempts: List<List<UseCase?>> = listOf(
+            listOf(preview, capture, analysis),
+            listOf(preview, analysis),
+            listOf(preview)
+        )
+        for (useCases in attempts) {
+            try {
+                camera = provider.bindToLifecycle(this, selector, *useCases.filterNotNull().toTypedArray())
+                if (capture !in useCases) capture = null
+                if (analysis !in useCases) analysis = null
+                break
+            } catch (e: Exception) {
+                provider.unbindAll()
+            }
+        }
+        val cam = camera
+        if (cam == null) {
+            toast("This lens can't stream here — pick another lens")
+            return
+        }
+        if (capture == null) toast("Snapshots unavailable on this lens")
+        if (analysis == null && presentation != null) toast("Phone preview unavailable while on monitor for this lens")
+
+        minFocusDiopters = lens.minFocusDiopters
+        attachPreviewTarget()
+        setupZoomUi(cam, keepZoom)
+        setupExposureUi()
+        setupFocusUi()
+        applyCaptureOptions()
+        if (torch) cam.cameraControl.enableTorch(true)
+        updateHud()
+    }
+
+    /** Route the live Preview to the monitor if one is in use, else to the phone screen. */
+    private fun attachPreviewTarget() {
+        val pres = presentation
+        if (pres != null) {
+            preview?.setSurfaceProvider(pres.previewView.surfaceProvider)
+            previewView.visibility = View.INVISIBLE
+            thumbView.visibility = View.VISIBLE
+            analysis?.setAnalyzer(analysisExecutor, thumbAnalyzer)
+        } else {
+            preview?.setSurfaceProvider(previewView.surfaceProvider)
+            previewView.visibility = View.VISIBLE
+            thumbView.visibility = View.GONE
+            analysis?.clearAnalyzer()
+        }
+    }
+
+    /** Low-res (~15 fps) copy of the feed for the phone screen while the monitor shows full quality. */
+    private val thumbAnalyzer = ImageAnalysis.Analyzer { image ->
+        try {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastThumbAt >= 66) {
+                lastThumbAt = now
+                val raw = image.toBitmap()
+                val deg = image.imageInfo.rotationDegrees
+                val bmp: Bitmap = if (deg != 0) {
+                    Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height,
+                        Matrix().apply { postRotate(deg.toFloat()) }, true)
+                } else raw
+                runOnUiThread {
+                    if (!frozen && presentation != null) {
+                        lastThumbAspect = bmp.width.toFloat() / bmp.height
+                        thumbView.setImageBitmap(bmp)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+        } finally {
+            image.close()
+        }
+    }
+
+    // =====================================================================
+    // Zoom / focus / exposure
+    // =====================================================================
+
+    private fun setupZoomUi(cam: Camera, initial: Float) {
+        cam.cameraInfo.zoomState.removeObservers(this)
+        cam.cameraInfo.zoomState.observe(this) { zs ->
+            zoomMin = zs.minZoomRatio
+            zoomMax = zs.maxZoomRatio
+            if (!zoomDragging) zoomSeek.progress = ratioToProgress(zs.zoomRatio)
+            zoomLabel.text = "Zoom %.1f×  (range %.1f–%.0f×)".format(zs.zoomRatio, zs.minZoomRatio, zs.maxZoomRatio)
+            updateHud()
+        }
+        cam.cameraInfo.zoomState.value?.let { zs ->
+            zoomMin = zs.minZoomRatio
+            zoomMax = zs.maxZoomRatio
+            cam.cameraControl.setZoomRatio(initial.coerceIn(zs.minZoomRatio, zs.maxZoomRatio))
+        }
+    }
+
+    private fun setZoom(r: Float) {
+        val cam = camera ?: return
+        val zs = cam.cameraInfo.zoomState.value ?: return
+        cam.cameraControl.setZoomRatio(r.coerceIn(zs.minZoomRatio, zs.maxZoomRatio))
+    }
+
+    private fun progressToRatio(p: Int): Float {
+        if (zoomMax <= zoomMin) return zoomMin
+        val lo = ln(zoomMin); val hi = ln(zoomMax)
+        return exp(lo + (hi - lo) * p / 1000f)
+    }
+
+    private fun ratioToProgress(r: Float): Int {
+        if (zoomMax <= zoomMin) return 0
+        val lo = ln(zoomMin); val hi = ln(zoomMax)
+        return ((ln(r) - lo) / (hi - lo) * 1000f).roundToInt().coerceIn(0, 1000)
+    }
+
+    private fun setupExposureUi() {
+        val es = camera?.cameraInfo?.exposureState ?: return
+        if (!es.isExposureCompensationSupported) {
+            evSeek.isEnabled = false
+            evLabel.text = "Exposure (fixed on this lens)"
+            return
+        }
+        evSeek.isEnabled = true
+        val r = es.exposureCompensationRange
+        evSeek.max = r.upper - r.lower
+        evSeek.progress = es.exposureCompensationIndex - r.lower
+        updateEvLabel(es.exposureCompensationIndex)
+    }
+
+    private fun updateEvLabel(index: Int) {
+        val step = camera?.cameraInfo?.exposureState?.exposureCompensationStep?.toFloat() ?: 0f
+        evLabel.text = "Exposure %+.1f EV".format(index * step)
+    }
+
+    private fun setupFocusUi() {
+        val adjustable = minFocusDiopters > 0f
+        mfSwitch.isEnabled = adjustable
+        if (!adjustable) manualFocus = false
+        mfSwitch.isChecked = manualFocus
+        focusSeek.isEnabled = manualFocus
+        focusDiopters = focusDiopters.coerceIn(0f, minFocusDiopters)
+        focusSeek.progress = if (adjustable) (focusDiopters / minFocusDiopters * 1000f).roundToInt() else 0
+        updateFocusLabel()
+    }
+
+    private fun updateFocusLabel() {
+        focusLabel.text = when {
+            minFocusDiopters <= 0f -> "Focus: fixed-focus lens"
+            !manualFocus -> "Focus: auto — tap image to focus & lock" +
+                "\nclosest ≈ ${(100f / minFocusDiopters).roundToInt()} cm"
+            focusDiopters < 0.01f -> "Focus: manual · ∞"
+            else -> "Focus: manual · ≈ ${(100f / focusDiopters).roundToInt()} cm"
+        }
+    }
+
+    /** Manual focus and AE lock are pushed straight to Camera2. */
+    private fun applyCaptureOptions() {
+        val cam = camera ?: return
+        val b = CaptureRequestOptions.Builder()
+        if (manualFocus && minFocusDiopters > 0f) {
+            b.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focusDiopters)
+        }
+        if (aeLock) b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, true)
+        Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(b.build())
+        updateHud()
+    }
+
+    private fun focusAt(point: MeteringPoint) {
+        val cam = camera ?: return
+        val action = FocusMeteringAction.Builder(
+            point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+        ).disableAutoCancel().build()   // stays locked until "Unlock focus"
+        cam.cameraControl.startFocusAndMetering(action)
+    }
+
+    /** Image rectangle inside a view when an image of [aspect] is drawn fit-center. */
+    private fun fitRect(w: Float, h: Float, aspect: Float): RectF {
+        return if (w / h > aspect) {
+            val iw = h * aspect; RectF((w - iw) / 2f, 0f, (w + iw) / 2f, h)
+        } else {
+            val ih = w / aspect; RectF(0f, (h - ih) / 2f, w, (h + ih) / 2f)
+        }
+    }
+
+    private fun onStageTap(x: Float, y: Float) {
+        if (frozen || camera == null) return
+        if (manualFocus) { toast("Manual focus is on — turn it off to tap-focus"); return }
+        val pres = presentation
+        if (pres != null) {
+            val pv = pres.previewView
+            if (pv.width == 0 || stage.width == 0) return
+            // Map the tap from the phone thumbnail to the same spot on the monitor feed.
+            val src = fitRect(stage.width.toFloat(), stage.height.toFloat(), lastThumbAspect)
+            if (!src.contains(x, y)) return
+            val u = (x - src.left) / src.width()
+            val v = (y - src.top) / src.height()
+            val dst = fitRect(pv.width.toFloat(), pv.height.toFloat(), lastThumbAspect)
+            val px = dst.left + u * dst.width()
+            val py = dst.top + v * dst.height()
+            focusAt(pv.meteringPointFactory.createPoint(px, py))
+            pres.overlay.showFocusRing(px, py)
+        } else {
+            focusAt(previewView.meteringPointFactory.createPoint(x, y))
+        }
+        overlay.showFocusRing(x, y)
+    }
+
+    // =====================================================================
+    // Controls
+    // =====================================================================
+
+    private fun wireControls() {
+        val tap = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+            override fun onSingleTapUp(e: MotionEvent): Boolean { onStageTap(e.x, e.y); return true }
+        })
+        val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                val z = camera?.cameraInfo?.zoomState?.value ?: return false
+                setZoom(z.zoomRatio * d.scaleFactor)
+                return true
+            }
+        })
+        stage.setOnTouchListener { v, ev ->
+            pinch.onTouchEvent(ev)
+            if (!pinch.isInProgress) tap.onTouchEvent(ev)
+            if (ev.actionMasked == MotionEvent.ACTION_UP) v.performClick()
+            true
+        }
+
+        zoomSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                if (fromUser) camera?.cameraControl?.setZoomRatio(progressToRatio(p))
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) { zoomDragging = true }
+            override fun onStopTrackingTouch(s: SeekBar?) { zoomDragging = false }
+        })
+        mapOf(R.id.z1 to 1f, R.id.z3 to 3f, R.id.z5 to 5f, R.id.z10 to 10f, R.id.z20 to 20f)
+            .forEach { (id, r) -> findViewById<Button>(id).setOnClickListener { setZoom(r) } }
+
+        mfSwitch.setOnClickListener {
+            manualFocus = mfSwitch.isChecked
+            if (manualFocus) {
+                camera?.cameraControl?.cancelFocusAndMetering()
+                if (focusDiopters <= 0f) focusDiopters = minFocusDiopters * 0.3f
+            }
+            setupFocusUi()
+            applyCaptureOptions()
+        }
+        focusSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                focusDiopters = minFocusDiopters * p / 1000f
+                updateFocusLabel()
+                applyCaptureOptions()
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) = Unit
+            override fun onStopTrackingTouch(s: SeekBar?) = Unit
+        })
+        findViewById<Button>(R.id.afResume).setOnClickListener {
+            if (manualFocus) { manualFocus = false; setupFocusUi(); applyCaptureOptions() }
+            camera?.cameraControl?.cancelFocusAndMetering()
+            toast("Continuous autofocus")
+        }
+
+        evSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val es = camera?.cameraInfo?.exposureState ?: return
+                val idx = es.exposureCompensationRange.lower + p
+                camera?.cameraControl?.setExposureCompensationIndex(idx)
+                updateEvLabel(idx)
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) = Unit
+            override fun onStopTrackingTouch(s: SeekBar?) = Unit
+        })
+        aeLockSwitch.setOnClickListener { aeLock = aeLockSwitch.isChecked; applyCaptureOptions() }
+
+        torchBtn.setOnClickListener {
+            val cam = camera ?: return@setOnClickListener
+            if (!cam.cameraInfo.hasFlashUnit()) { toast("No light on this lens"); return@setOnClickListener }
+            torch = !torch
+            cam.cameraControl.enableTorch(torch)
+            refreshButtons()
+        }
+        overlayBtn.setOnClickListener {
+            val next = OverlayView.Mode.values()[(overlay.mode.ordinal + 1) % 3]
+            overlay.mode = next
+            presentation?.overlay?.mode = next
+            refreshButtons()
+        }
+        rotateBtn.setOnClickListener { rotation = (rotation + 90) % 360; applyTransforms(); refreshButtons() }
+        mirrorBtn.setOnClickListener { mirrored = !mirrored; applyTransforms(); refreshButtons() }
+        freezeBtn.setOnClickListener { toggleFreeze() }
+        findViewById<Button>(R.id.snapBtn).setOnClickListener { snapshot() }
+
+        monitorSwitch.setOnClickListener { updatePresentation(force = true) }
+        hudSwitch.setOnClickListener { updateHud() }
+    }
+
+    private fun refreshButtons() {
+        torchBtn.text = if (torch) "Light: ON" else "Light: off"
+        overlayBtn.text = "Reticle: ${overlay.mode.label}"
+        rotateBtn.text = "Rotate: $rotation°"
+        mirrorBtn.text = if (mirrored) "Mirror: ON" else "Mirror: off"
+        freezeBtn.text = if (frozen) "▶ Live" else "❚❚ Freeze"
+    }
+
+    /** Rotation/mirror applied to the phone stage and the monitor stage together. */
+    private fun applyTransforms() {
+        applyStageTransform(stage)
+        presentation?.let { applyStageTransform(it.stage) }
+    }
+
+    private fun applyStageTransform(v: View) {
+        v.rotation = rotation.toFloat()
+        val fit = if (rotation % 180 != 0 && v.width > 0 && v.height > 0) {
+            val w = v.width.toFloat(); val h = v.height.toFloat()
+            min(w / h, h / w)
+        } else 1f
+        v.scaleX = fit * (if (mirrored) -1f else 1f)
+        v.scaleY = fit
+    }
+
+    private fun toggleFreeze() {
+        frozen = !frozen
+        val pres = presentation
+        if (frozen) {
+            if (pres != null) pres.freeze()
+            else {
+                freezeView.setImageBitmap(previewView.bitmap)
+                freezeView.visibility = View.VISIBLE
+            }
+        } else {
+            pres?.unfreeze()
+            freezeView.visibility = View.GONE
+            freezeView.setImageDrawable(null)
+        }
+        refreshButtons()
+        updateHud()
+    }
+
+    private fun snapshot() {
+        val ic = capture ?: run { toast("Snapshots unavailable on this lens"); return }
+        val name = "BenchScope_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/BenchScope")
+        }
+        val opts = ImageCapture.OutputFileOptions.Builder(
+            contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+        ).build()
+        ic.takePicture(opts, ContextCompat.getMainExecutor(this),
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(r: ImageCapture.OutputFileResults) =
+                    toast("Saved to Pictures/BenchScope")
+                override fun onError(e: ImageCaptureException) =
+                    toast("Snapshot failed: ${e.message}")
+            })
+    }
+
+    // =====================================================================
+    // External monitor (Presentation API)
+    // =====================================================================
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) = updatePresentation()
+        override fun onDisplayRemoved(id: Int) = updatePresentation()
+        override fun onDisplayChanged(id: Int) = updatePresentation()
+    }
+
+    private fun findExternalDisplay(): Display? {
+        val ownId = previewView.display?.displayId ?: Display.DEFAULT_DISPLAY
+        return displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
+            .firstOrNull { it.displayId != ownId }
+    }
+
+    private fun updatePresentation(force: Boolean = false) {
+        val target = if (monitorSwitch.isChecked) findExternalDisplay() else null
+        val current = presentation
+        if (!force && current?.display?.displayId == target?.displayId) return
+
+        closePresentation()
+        if (target != null) {
+            val p = MonitorPresentation(this, target)
+            p.onLayout = { applyStageTransform(p.stage) }
+            p.setOnDismissListener {
+                if (presentation === p) {
+                    presentation = null
+                    attachPreviewTarget()
+                    updateHud()
+                }
+            }
+            try {
+                p.show()
+                presentation = p
+                p.overlay.mode = overlay.mode
+            } catch (e: WindowManager.InvalidDisplayException) {
+                toast("Couldn't open the monitor display")
+            }
+        }
+        if (frozen) toggleFreeze()
+        attachPreviewTarget()
+        applyTransforms()
+        updateHud()
+    }
+
+    private fun closePresentation() {
+        val p = presentation ?: return
+        presentation = null
+        p.dismiss()
+        attachPreviewTarget()
+    }
+
+    private fun updateHud() {
+        val z = camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: 1f
+        val parts = mutableListOf("%.1f×".format(z))
+        lenses.getOrNull(selectedLens)?.let { parts += it.short }
+        parts += when {
+            manualFocus && focusDiopters >= 0.01f -> "MF ${(100f / focusDiopters).roundToInt()} cm"
+            manualFocus -> "MF ∞"
+            else -> "AF"
+        }
+        if (aeLock) parts += "AE-L"
+        if (frozen) parts += "FROZEN"
+        val hud = parts.joinToString("  ·  ")
+
+        val pres = presentation
+        pres?.hud?.text = hud
+        pres?.hud?.visibility = if (hudSwitch.isChecked) View.VISIBLE else View.GONE
+
+        monitorBadge.text = if (pres != null) "🖥 ON MONITOR · $hud" else hud
+        statusText.text = if (pres != null) {
+            val d = pres.display
+            "Monitor: ${d.name} (${d.mode.physicalWidth}×${d.mode.physicalHeight}). " +
+                "Phone shows a low-res copy; tap it to focus, pinch to zoom."
+        } else {
+            "Monitor: none. Plug in USB-C → HDMI with screen mirroring (not DeX) " +
+                "for a clean full-screen feed. In DeX the app simply runs in a window."
+        }
+    }
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+}
