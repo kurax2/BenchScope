@@ -162,6 +162,13 @@
                     android:checked="true"
                     android:text="Focus peaking while turning ring"
                     android:textColor="#FFFFFF" />
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/nrSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:text="Strong noise reduction"
+                    android:textColor="#FFFFFF" />
 
                 <LinearLayout
                     android:layout_width="match_parent"

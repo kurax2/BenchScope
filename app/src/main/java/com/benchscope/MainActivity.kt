@@ -115,6 +115,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var focusLabel: TextView
     private lateinit var focusRing: FocusRingView
     private lateinit var peakSwitch: SwitchCompat
+    private lateinit var nrSwitch: SwitchCompat
     private lateinit var peakView: ImageView
     private lateinit var evLabel: TextView
     private lateinit var evSeek: SeekBar
@@ -152,6 +153,12 @@ class MainActivity : AppCompatActivity() {
             frameCount.incrementAndGet()
             result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let { activePhysicalId = it }
             result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { focusNowDiopters = it }
+            // The streaming lens's own report is more trustworthy than the logical camera's.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val id = pinnedPhysicalId ?: activePhysicalId
+                val pr = if (id != null) result.physicalCameraTotalResults[id] else null
+                physFocusDiopters = pr?.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: -1f
+            }
         }
     }
 
@@ -160,6 +167,9 @@ class MainActivity : AppCompatActivity() {
     private val lensMeta = mutableMapOf<String, LensMeta>()
     @Volatile private var activePhysicalId: String? = null
     @Volatile private var focusNowDiopters = -1f
+    @Volatile private var physFocusDiopters = -1f
+    @Volatile private var pinnedPhysicalId: String? = null
+    private var ringEngaged = false
     private var lensLine = ""
     private var hint = ""
     private val fpsTicker = object : Runnable {
@@ -188,6 +198,7 @@ class MainActivity : AppCompatActivity() {
     private var peakRunning = false
     private var peakBusy = false
     private var aeLock = false
+    private var nrHighQuality = false
     private var torch = true   // light on at start-up
     private var torchLevel = 0
     private var torchMax = 0
@@ -288,6 +299,7 @@ class MainActivity : AppCompatActivity() {
         focusLabel = findViewById(R.id.focusLabel)
         focusRing = findViewById(R.id.focusRing)
         peakSwitch = findViewById(R.id.peakSwitch)
+        nrSwitch = findViewById(R.id.nrSwitch)
         peakView = findViewById(R.id.peakView)
         evLabel = findViewById(R.id.evLabel)
         evSeek = findViewById(R.id.evSeek)
@@ -308,6 +320,7 @@ class MainActivity : AppCompatActivity() {
     private fun loadPrefs() {
         selectedLens = prefs.getInt("lens", 0)
         peakSwitch.isChecked = prefs.getBoolean("peaking", true)
+        nrSwitch.isChecked = prefs.getBoolean("nr", true)
         torchLevel = prefs.getInt("torchLevel", 0)
         targetFps = prefs.getInt("fps", 60)
         monitorSwitch.isChecked = prefs.getBoolean("monitor", true)
@@ -318,6 +331,7 @@ class MainActivity : AppCompatActivity() {
         prefs.edit()
             .putInt("lens", selectedLens)
             .putBoolean("peaking", peakSwitch.isChecked)
+            .putBoolean("nr", nrSwitch.isChecked)
             .putInt("torchLevel", torchLevel)
             .putInt("fps", targetFps)
             .putFloat("zoom", camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: 5f)
@@ -537,6 +551,12 @@ class MainActivity : AppCompatActivity() {
 
         minFocusDiopters = lens.minFocusDiopters
         readTorchRange(lens.cameraId)
+        pinnedPhysicalId = lens.physicalId
+        nrHighQuality = runCatching {
+            getSystemService(CameraManager::class.java).getCameraCharacteristics(lens.physicalId ?: lens.cameraId)
+                .get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+                ?.contains(CameraCharacteristics.NOISE_REDUCTION_MODE_HIGH_QUALITY) == true
+        }.getOrDefault(false)
         setupTorchUi()
         chooseFpsRange(lens.cameraId, announce = false)
         attachPreviewTarget()
@@ -699,21 +719,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** First touch of the ring: take over from AF exactly where it landed (DMF). */
+    /** Touching the ring changes nothing by itself: focus only hands over once the ring actually turns. */
     private fun beginRingFocus() {
-        if (minFocusDiopters <= 0f) return
+        ringEngaged = false
+        pokePeaking()
+    }
+
+    private fun engageRing() {
         if (!manualFocus) {
-            focusDiopters = if (focusNowDiopters > 0.01f) focusNowDiopters.coerceAtMost(minFocusDiopters)
+            val reported = if (physFocusDiopters > 0.01f) physFocusDiopters else focusNowDiopters
+            focusDiopters = if (reported > 0.01f) reported.coerceAtMost(minFocusDiopters)
                 else minFocusDiopters * 0.5f
             manualFocus = true
         }
         // One full-width drag ≈ ±3 % of the distance (≈ ±4 mm at 13 cm): fine enough for 10× zoom.
         ringSpan = (focusDiopters * 0.06f).coerceAtLeast(0.1f)
-        applyCaptureOptions()
-        pokePeaking()
+        ringEngaged = true
     }
 
     private fun ringMoved(fraction: Float) {
-        if (!manualFocus) return
+        if (minFocusDiopters <= 0f) return
+        if (!ringEngaged) engageRing()
         focusDiopters = (focusDiopters + fraction * ringSpan).coerceIn(0f, minFocusDiopters)
         updateFocusLabel()
         applyCaptureOptions()
@@ -809,7 +835,9 @@ class MainActivity : AppCompatActivity() {
                 (if (focusNowDiopters > 0.01f) " · ≈ ${fmtMm(focusNowDiopters)}" else "") +
                 "\nTap image to refocus · drag ring to fine-tune"
             focusDiopters < 0.01f -> "Focus: fine-tuned · ∞\nTap image to return to AF"
-            else -> "Focus: fine-tuned · ≈ ${fmtMm(focusDiopters)}\nTap image to return to AF"
+            else -> "Focus: fine-tuned · ≈ ${fmtMm(focusDiopters)}" +
+                (if (physFocusDiopters > 0.01f) " (lens says ${fmtMm(physFocusDiopters)})" else "") +
+                "\nTap image to return to AF"
         }
     }
 
@@ -822,6 +850,11 @@ class MainActivity : AppCompatActivity() {
             b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focusDiopters)
         }
         if (aeLock) b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, true)
+        if (nrSwitch.isChecked && nrHighQuality) {
+            b.setCaptureRequestOption(
+                CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            )
+        }
         fpsRange?.let { b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         if (torch && torchMax > 1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             b.setCaptureRequestOption(CaptureRequest.FLASH_STRENGTH_LEVEL, torchLevel)
@@ -890,8 +923,9 @@ class MainActivity : AppCompatActivity() {
             // Map the tap from the phone thumbnail to the same spot on the monitor feed.
             val src = fitRect(stage.width.toFloat(), stage.height.toFloat(), lastThumbAspect)
             if (!src.contains(x, y)) return
-            val u = (x - src.left) / src.width()
-            val v = (y - src.top) / src.height()
+            var u = (x - src.left) / src.width()
+            var v = (y - src.top) / src.height()
+            if (monitorFlipped) { u = 1f - u; v = 1f - v }   // monitor view is turned 180°
             val dst = fitRect(pv.width.toFloat(), pv.height.toFloat(), lastThumbAspect)
             val px = dst.left + u * dst.width()
             val py = dst.top + v * dst.height()
@@ -939,6 +973,10 @@ class MainActivity : AppCompatActivity() {
         focusRing.onDelta = { f -> ringMoved(f) }
         focusRing.onEnd = { pokePeaking() }
         peakSwitch.setOnClickListener { if (!peakSwitch.isChecked) clearPeaking() }
+        nrSwitch.setOnClickListener {
+            if (nrSwitch.isChecked && !nrHighQuality) toast("This lens doesn't offer stronger noise reduction")
+            applyCaptureOptions()
+        }
 
         evSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
@@ -1016,10 +1054,26 @@ class MainActivity : AppCompatActivity() {
 
     private var lastRotation = -1
 
+    /**
+     * The monitor stays landscape. When the phone is in landscape with its top on the right
+     * (reverse landscape), the camera sees the bench upside down, so turn the monitor view 180°.
+     * Portrait keeps whichever landscape state was last used.
+     */
+    private var monitorFlipped = false
+
+    private fun applyMonitorFlip() {
+        when (phoneRotation()) {
+            Surface.ROTATION_90 -> monitorFlipped = false
+            Surface.ROTATION_270 -> monitorFlipped = true
+        }
+        presentation?.stage?.rotation = if (monitorFlipped) 180f else 0f
+    }
+
     private fun onPhoneRotated() {
         val r = phoneRotation()
         if (r == lastRotation) return
         lastRotation = r
+        applyMonitorFlip()
         preview?.setTargetRotation(previewRotation())
         capture?.setTargetRotation(r)
         analysis?.setTargetRotation(r)
@@ -1194,6 +1248,8 @@ class MainActivity : AppCompatActivity() {
             }
             try {
                 p.show()
+                presentation = p
+                applyMonitorFlip()
                 presentation = p
             } catch (e: WindowManager.InvalidDisplayException) {
                 toast("Couldn't open the monitor display")
