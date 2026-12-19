@@ -129,6 +129,11 @@
                 <Button android:id="@+id/torchBtn" style="@style/Ctl" />
                 <Button android:id="@+id/overlayBtn" style="@style/Ctl" />
             </LinearLayout>
+            <TextView android:id="@+id/torchLabel" style="@style/Lbl" android:text="Light brightness" />
+            <SeekBar
+                android:id="@+id/torchSeek"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content" />
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"

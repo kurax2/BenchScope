@@ -10,6 +10,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.MediaStore
@@ -94,6 +95,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var evSeek: SeekBar
     private lateinit var aeLockSwitch: SwitchCompat
     private lateinit var torchBtn: Button
+    private lateinit var torchLabel: TextView
+    private lateinit var torchSeek: SeekBar
     private lateinit var overlayBtn: Button
     private lateinit var rotateBtn: Button
     private lateinit var mirrorBtn: Button
@@ -121,6 +124,9 @@ class MainActivity : AppCompatActivity() {
     private var minFocusDiopters = 0f
     private var aeLock = false
     private var torch = false
+    private var torchLevel = 0
+    private var torchMax = 0
+    private var torchDefault = 0
     private var rotation = 0          // 0, 90, 180, 270
     private var mirrored = false
     private var frozen = false
@@ -192,6 +198,8 @@ class MainActivity : AppCompatActivity() {
         evSeek = findViewById(R.id.evSeek)
         aeLockSwitch = findViewById(R.id.aeLockSwitch)
         torchBtn = findViewById(R.id.torchBtn)
+        torchLabel = findViewById(R.id.torchLabel)
+        torchSeek = findViewById(R.id.torchSeek)
         overlayBtn = findViewById(R.id.overlayBtn)
         rotateBtn = findViewById(R.id.rotateBtn)
         mirrorBtn = findViewById(R.id.mirrorBtn)
@@ -210,6 +218,7 @@ class MainActivity : AppCompatActivity() {
         mirrored = prefs.getBoolean("mirror", false)
         overlay.mode = OverlayView.Mode.values()[prefs.getInt("overlay", 1).coerceIn(0, 2)]
         focusDiopters = prefs.getFloat("focus", 0f)
+        torchLevel = prefs.getInt("torchLevel", 0)
         monitorSwitch.isChecked = prefs.getBoolean("monitor", true)
         hudSwitch.isChecked = prefs.getBoolean("hud", true)
     }
@@ -221,6 +230,7 @@ class MainActivity : AppCompatActivity() {
             .putBoolean("mirror", mirrored)
             .putInt("overlay", overlay.mode.ordinal)
             .putFloat("focus", focusDiopters)
+            .putInt("torchLevel", torchLevel)
             .putFloat("zoom", camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: 5f)
             .putBoolean("monitor", monitorSwitch.isChecked)
             .putBoolean("hud", hudSwitch.isChecked)
@@ -355,6 +365,8 @@ class MainActivity : AppCompatActivity() {
         if (analysis == null && presentation != null) toast("Phone preview unavailable while on monitor for this lens")
 
         minFocusDiopters = lens.minFocusDiopters
+        readTorchRange(lens.cameraId)
+        setupTorchUi()
         attachPreviewTarget()
         setupZoomUi(cam, keepZoom)
         setupExposureUi()
@@ -503,8 +515,45 @@ class MainActivity : AppCompatActivity() {
             b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focusDiopters)
         }
         if (aeLock) b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, true)
+        if (torch && torchMax > 1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            b.setCaptureRequestOption(CaptureRequest.FLASH_STRENGTH_LEVEL, torchLevel)
+        }
         Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(b.build())
         updateHud()
+    }
+
+    // ---- flash brightness (Android 15+, only if the phone supports it) ----
+
+    private fun readTorchRange(cameraId: String) {
+        torchMax = 0; torchDefault = 0
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return
+        val ch = runCatching {
+            getSystemService(CameraManager::class.java).getCameraCharacteristics(cameraId)
+        }.getOrNull() ?: return
+        torchMax = ch.get(CameraCharacteristics.FLASH_TORCH_STRENGTH_MAX_LEVEL) ?: 0
+        torchDefault = ch.get(CameraCharacteristics.FLASH_TORCH_STRENGTH_DEFAULT_LEVEL) ?: 0
+    }
+
+    private fun setupTorchUi() {
+        if (torchMax <= 1) {
+            torchSeek.visibility = View.GONE
+            torchLabel.text = "Light brightness: not adjustable on this phone"
+            return
+        }
+        torchSeek.visibility = View.VISIBLE
+        torchSeek.max = torchMax - 1
+        if (torchLevel !in 1..torchMax) {
+            torchLevel = if (torchDefault in 1..torchMax) torchDefault else (torchMax + 1) / 2
+        }
+        torchSeek.progress = torchLevel - 1
+        updateTorchLabel()
+    }
+
+    private fun updateTorchLabel() {
+        if (torchMax <= 1) return
+        val pct = (torchLevel * 100f / torchMax).roundToInt()
+        torchLabel.text = "Light brightness: $pct%  ($torchLevel/$torchMax)" +
+            if (torch) "" else "  — light is off"
     }
 
     private fun focusAt(point: MeteringPoint) {
@@ -615,6 +664,16 @@ class MainActivity : AppCompatActivity() {
             override fun onStartTrackingTouch(s: SeekBar?) = Unit
             override fun onStopTrackingTouch(s: SeekBar?) = Unit
         })
+        torchSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                torchLevel = p + 1
+                updateTorchLabel()
+                if (torch) applyCaptureOptions()
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) = Unit
+            override fun onStopTrackingTouch(s: SeekBar?) = Unit
+        })
         aeLockSwitch.setOnClickListener { aeLock = aeLockSwitch.isChecked; applyCaptureOptions() }
 
         torchBtn.setOnClickListener {
@@ -622,6 +681,8 @@ class MainActivity : AppCompatActivity() {
             if (!cam.cameraInfo.hasFlashUnit()) { toast("No light on this lens"); return@setOnClickListener }
             torch = !torch
             cam.cameraControl.enableTorch(torch)
+            applyCaptureOptions()
+            updateTorchLabel()
             refreshButtons()
         }
         overlayBtn.setOnClickListener {
