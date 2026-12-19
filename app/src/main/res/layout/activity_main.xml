@@ -148,6 +148,13 @@
                 <Button android:id="@+id/freezeBtn" style="@style/Ctl" />
                 <Button android:id="@+id/snapBtn" style="@style/Ctl" android:text="Snapshot" />
             </LinearLayout>
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+                <Button android:id="@+id/recordBtn" style="@style/Ctl" />
+                <Button android:id="@+id/fpsBtn" style="@style/Ctl" />
+            </LinearLayout>
 
             <TextView style="@style/Lbl" android:text="External monitor" />
             <androidx.appcompat.widget.SwitchCompat

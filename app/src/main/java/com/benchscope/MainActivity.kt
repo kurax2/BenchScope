@@ -6,14 +6,19 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.RectF
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.util.Range
 import android.util.Size
 import android.view.Display
 import android.view.GestureDetector
@@ -53,6 +58,14 @@ import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
@@ -60,6 +73,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.min
@@ -101,6 +115,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rotateBtn: Button
     private lateinit var mirrorBtn: Button
     private lateinit var freezeBtn: Button
+    private lateinit var recordBtn: Button
+    private lateinit var fpsBtn: Button
     private lateinit var monitorSwitch: SwitchCompat
     private lateinit var hudSwitch: SwitchCompat
 
@@ -110,6 +126,29 @@ class MainActivity : AppCompatActivity() {
     private var preview: Preview? = null
     private var capture: ImageCapture? = null
     private var analysis: ImageAnalysis? = null
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var recording: Recording? = null
+    private var recSeconds = 0L
+    private var streamInfo = ""
+
+    // ---- frame rate ----
+    private var targetFps = 30
+    private var fpsRange: Range<Int>? = null
+    private val frameCount = AtomicInteger(0)
+    @Volatile private var measuredFps = 0
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val frameCounter = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult
+        ) { frameCount.incrementAndGet() }
+    }
+    private val fpsTicker = object : Runnable {
+        override fun run() {
+            measuredFps = frameCount.getAndSet(0)
+            updateHud()
+            uiHandler.postDelayed(this, 1000)
+        }
+    }
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var lenses: List<LensOption> = emptyList()
     private var selectedLens = 0
@@ -166,10 +205,14 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         displayManager.registerDisplayListener(displayListener, null)
         updatePresentation()
+        frameCount.set(0)
+        uiHandler.postDelayed(fpsTicker, 1000)
     }
 
     override fun onStop() {
         displayManager.unregisterDisplayListener(displayListener)
+        uiHandler.removeCallbacks(fpsTicker)
+        stopRecording()
         closePresentation()
         savePrefs()
         super.onStop()
@@ -204,6 +247,8 @@ class MainActivity : AppCompatActivity() {
         rotateBtn = findViewById(R.id.rotateBtn)
         mirrorBtn = findViewById(R.id.mirrorBtn)
         freezeBtn = findViewById(R.id.freezeBtn)
+        recordBtn = findViewById(R.id.recordBtn)
+        fpsBtn = findViewById(R.id.fpsBtn)
         monitorSwitch = findViewById(R.id.monitorSwitch)
         hudSwitch = findViewById(R.id.hudSwitch)
 
@@ -219,6 +264,7 @@ class MainActivity : AppCompatActivity() {
         overlay.mode = OverlayView.Mode.values()[prefs.getInt("overlay", 1).coerceIn(0, 2)]
         focusDiopters = prefs.getFloat("focus", 0f)
         torchLevel = prefs.getInt("torchLevel", 0)
+        targetFps = prefs.getInt("fps", 60)
         monitorSwitch.isChecked = prefs.getBoolean("monitor", true)
         hudSwitch.isChecked = prefs.getBoolean("hud", true)
     }
@@ -231,6 +277,7 @@ class MainActivity : AppCompatActivity() {
             .putInt("overlay", overlay.mode.ordinal)
             .putFloat("focus", focusDiopters)
             .putInt("torchLevel", torchLevel)
+            .putInt("fps", targetFps)
             .putFloat("zoom", camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: 5f)
             .putBoolean("monitor", monitorSwitch.isChecked)
             .putBoolean("hud", hudSwitch.isChecked)
@@ -304,20 +351,30 @@ class MainActivity : AppCompatActivity() {
         val lens = lenses.getOrNull(selectedLens) ?: return
         val keepZoom = if (resetZoom) prefs.getFloat("zoom", 5f)
             else camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: 5f
+        stopRecording()
         provider.unbindAll()
         camera = null
 
         val targetRotation = previewView.display?.rotation ?: Surface.ROTATION_90
+        val pres = presentation
+        val want4k = (pres?.display?.mode?.physicalWidth ?: 0) >= 3840
+
         val wide = ResolutionSelector.Builder()
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
             .build()
+        val previewSel = if (want4k) ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(
+                ResolutionStrategy(Size(3840, 2160), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
+            ).build() else wide
         val small = ResolutionSelector.Builder()
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
             .setResolutionStrategy(
                 ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
             ).build()
 
-        val pb = Preview.Builder().setResolutionSelector(wide).setTargetRotation(targetRotation)
+        val pb = Preview.Builder().setResolutionSelector(previewSel).setTargetRotation(targetRotation)
+        Camera2Interop.Extender(pb).setSessionCaptureCallback(frameCounter)
         val cb = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
             .setResolutionSelector(wide)
@@ -327,31 +384,52 @@ class MainActivity : AppCompatActivity() {
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setTargetRotation(targetRotation)
+        val recorder = Recorder.Builder()
+            .setQualitySelector(
+                QualitySelector.fromOrderedList(
+                    listOf(Quality.UHD, Quality.FHD, Quality.HD),
+                    FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+                )
+            ).build()
+        val vb = VideoCapture.Builder(recorder).setTargetRotation(targetRotation)
         lens.physicalId?.let { pid ->
             Camera2Interop.Extender(pb).setPhysicalCameraId(pid)
             Camera2Interop.Extender(cb).setPhysicalCameraId(pid)
             Camera2Interop.Extender(ab).setPhysicalCameraId(pid)
+            Camera2Interop.Extender(vb).setPhysicalCameraId(pid)
         }
-        preview = pb.build()
-        capture = cb.build()
-        analysis = ab.build()
+        val prev = pb.build()
+        val cap = cb.build()
+        val ana: ImageAnalysis? = if (pres != null) ab.build() else null   // phone copy only needed with a monitor
+        val vid = vb.build()
+        preview = prev
+        analysis = ana
         attachPreviewTarget()
 
         val selector = CameraSelector.Builder()
             .addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == lens.cameraId } }
             .build()
 
-        val attempts: List<List<UseCase?>> = listOf(
-            listOf(preview, capture, analysis),
-            listOf(preview, analysis),
-            listOf(preview)
-        )
-        for (useCases in attempts) {
+        // Try the richest combination first; drop extras the phone can't run together.
+        val extras: List<List<UseCase>> = listOf(listOf(cap, vid), listOf(vid), listOf(cap), emptyList())
+        capture = null
+        videoCapture = null
+        for (ex in extras) {
+            val useCases = listOfNotNull<UseCase>(prev, ana) + ex
             try {
-                camera = provider.bindToLifecycle(this, selector, *useCases.filterNotNull().toTypedArray())
-                if (capture !in useCases) capture = null
-                if (analysis !in useCases) analysis = null
+                camera = provider.bindToLifecycle(this, selector, *useCases.toTypedArray())
+                capture = if (ex.contains(cap)) cap else null
+                videoCapture = if (ex.contains(vid)) vid else null
                 break
+            } catch (e: Exception) {
+                provider.unbindAll()
+            }
+        }
+        if (camera == null && ana != null) {
+            try {
+                camera = provider.bindToLifecycle(this, selector, prev)
+                analysis = null
+                toast("Phone preview unavailable while on monitor for this lens")
             } catch (e: Exception) {
                 provider.unbindAll()
             }
@@ -361,19 +439,40 @@ class MainActivity : AppCompatActivity() {
             toast("This lens can't stream here — pick another lens")
             return
         }
-        if (capture == null) toast("Snapshots unavailable on this lens")
-        if (analysis == null && presentation != null) toast("Phone preview unavailable while on monitor for this lens")
 
         minFocusDiopters = lens.minFocusDiopters
         readTorchRange(lens.cameraId)
         setupTorchUi()
+        chooseFpsRange(lens.cameraId, announce = false)
         attachPreviewTarget()
         setupZoomUi(cam, keepZoom)
         setupExposureUi()
         setupFocusUi()
         applyCaptureOptions()
         if (torch) cam.cameraControl.enableTorch(true)
+
+        val res = prev.resolutionInfo?.resolution
+        val resText = if (res != null) "${maxOf(res.width, res.height)}×${minOf(res.width, res.height)}" else "?"
+        streamInfo = "Feed $resText" + (if (want4k) " (4K monitor)" else "") +
+            " · photo " + (if (capture != null) "full-res" else "screen grab") +
+            " · video " + (if (videoCapture != null) "✓" else "✗")
+        refreshButtons()
         updateHud()
+    }
+
+    /** Pick a fixed AE frame-rate range (e.g. 60–60) the camera offers; fall back to 30. */
+    private fun chooseFpsRange(cameraId: String, announce: Boolean) {
+        val ranges = runCatching {
+            getSystemService(CameraManager::class.java).getCameraCharacteristics(cameraId)
+                .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        }.getOrNull()?.toList() ?: emptyList()
+        fun pick(f: Int) = ranges.filter { it.upper == f }.maxByOrNull { it.lower }
+        var r = pick(targetFps)
+        if (r == null && targetFps == 60) {
+            if (announce) toast("60 fps isn't offered to apps on this lens — staying at 30")
+            r = pick(30)
+        }
+        fpsRange = r
     }
 
     /** Route the live Preview to the monitor if one is in use, else to the phone screen. */
@@ -515,6 +614,7 @@ class MainActivity : AppCompatActivity() {
             b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focusDiopters)
         }
         if (aeLock) b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, true)
+        fpsRange?.let { b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         if (torch && torchMax > 1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             b.setCaptureRequestOption(CaptureRequest.FLASH_STRENGTH_LEVEL, torchLevel)
         }
@@ -695,6 +795,13 @@ class MainActivity : AppCompatActivity() {
         mirrorBtn.setOnClickListener { mirrored = !mirrored; applyTransforms(); refreshButtons() }
         freezeBtn.setOnClickListener { toggleFreeze() }
         findViewById<Button>(R.id.snapBtn).setOnClickListener { snapshot() }
+        recordBtn.setOnClickListener { toggleRecording() }
+        fpsBtn.setOnClickListener {
+            targetFps = if (targetFps == 60) 30 else 60
+            lenses.getOrNull(selectedLens)?.let { chooseFpsRange(it.cameraId, announce = true) }
+            applyCaptureOptions()
+            refreshButtons()
+        }
 
         monitorSwitch.setOnClickListener { updatePresentation(force = true) }
         hudSwitch.setOnClickListener { updateHud() }
@@ -706,6 +813,10 @@ class MainActivity : AppCompatActivity() {
         rotateBtn.text = "Rotate: $rotation°"
         mirrorBtn.text = if (mirrored) "Mirror: ON" else "Mirror: off"
         freezeBtn.text = if (frozen) "▶ Live" else "❚❚ Freeze"
+        recordBtn.text = if (recording != null)
+            "■ Stop %d:%02d".format(recSeconds / 60, recSeconds % 60) else "● Record"
+        val actual = fpsRange?.upper
+        fpsBtn.text = if (actual != null && actual != targetFps) "FPS: $actual (asked $targetFps)" else "FPS: $targetFps"
     }
 
     /** Rotation/mirror applied to the phone stage and the monitor stage together. */
@@ -742,8 +853,76 @@ class MainActivity : AppCompatActivity() {
         updateHud()
     }
 
+    /** Used when the phone can't run a full-res photo stream alongside the others. */
+    private fun saveScreenGrab() {
+        val pv = presentation?.previewView ?: previewView
+        val bmp = pv.bitmap ?: run { toast("Nothing to save yet"); return }
+        val name = "BenchScope_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/BenchScope")
+        }
+        try {
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("no uri")
+            contentResolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+            toast("Saved screen grab to Pictures/BenchScope")
+        } catch (e: Exception) {
+            toast("Snapshot failed: ${e.message}")
+        }
+    }
+
+    // ---- video recording (no audio) ----
+
+    private fun toggleRecording() {
+        if (recording != null) { stopRecording(); return }
+        val vc = videoCapture ?: run {
+            toast("Video can't run alongside the other streams on this lens"); return
+        }
+        val name = "BenchScope_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/BenchScope")
+        }
+        val out = MediaStoreOutputOptions.Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+            .setContentValues(values)
+            .build()
+        recSeconds = 0
+        recording = vc.output.prepareRecording(this, out)
+            .start(ContextCompat.getMainExecutor(this)) { ev ->
+                when (ev) {
+                    is VideoRecordEvent.Status -> {
+                        recSeconds = ev.recordingStats.recordedDurationNanos / 1_000_000_000L
+                        refreshButtons()
+                    }
+                    is VideoRecordEvent.Finalize -> {
+                        if (ev.hasError() && ev.error != VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE) {
+                            toast("Recording problem (code ${ev.error})")
+                        } else {
+                            toast("Saved video to Movies/BenchScope")
+                        }
+                        recording = null
+                        refreshButtons()
+                        updateHud()
+                    }
+                    else -> Unit
+                }
+            }
+        refreshButtons()
+        updateHud()
+    }
+
+    private fun stopRecording() {
+        val r = recording ?: return
+        recording = null
+        r.stop()
+        refreshButtons()
+    }
+
     private fun snapshot() {
-        val ic = capture ?: run { toast("Snapshots unavailable on this lens"); return }
+        val ic = capture ?: run { saveScreenGrab(); return }
         val name = "BenchScope_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
@@ -803,7 +982,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (frozen) toggleFreeze()
-        attachPreviewTarget()
+        if (cameraProvider != null && lenses.isNotEmpty()) bindCamera(resetZoom = false)
+        else attachPreviewTarget()
         applyTransforms()
         updateHud()
     }
@@ -825,6 +1005,8 @@ class MainActivity : AppCompatActivity() {
             else -> "AF"
         }
         if (aeLock) parts += "AE-L"
+        if (measuredFps > 0) parts += "$measuredFps fps"
+        if (recording != null) parts += "● REC %d:%02d".format(recSeconds / 60, recSeconds % 60)
         if (frozen) parts += "FROZEN"
         val hud = parts.joinToString("  ·  ")
 
@@ -836,10 +1018,10 @@ class MainActivity : AppCompatActivity() {
         statusText.text = if (pres != null) {
             val d = pres.display
             "Monitor: ${d.name} (${d.mode.physicalWidth}×${d.mode.physicalHeight}). " +
-                "Phone shows a low-res copy; tap it to focus, pinch to zoom."
+                "Phone shows a low-res copy; tap it to focus, pinch to zoom.\n$streamInfo"
         } else {
             "Monitor: none. Plug in USB-C → HDMI with screen mirroring (not DeX) " +
-                "for a clean full-screen feed. In DeX the app simply runs in a window."
+                "for a clean full-screen feed. In DeX the app simply runs in a window.\n$streamInfo"
         }
     }
 
