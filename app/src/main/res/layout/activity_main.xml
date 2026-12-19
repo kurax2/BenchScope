@@ -74,15 +74,23 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
-            android:padding="10dp">
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:paddingTop="6dp"
+            android:paddingBottom="10dp">
 
-            <TextView style="@style/Lbl" android:layout_marginTop="0dp" android:text="Lens" />
-            <Spinner
-                android:id="@+id/lensSpinner"
+            <!-- ===== Everyday controls ===== -->
+            <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content" />
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+                <Button android:id="@+id/freezeBtn" style="@style/Ctl" />
+                <Button android:id="@+id/snapBtn" style="@style/Ctl" android:text="📷 Snap" />
+                <Button android:id="@+id/recordBtn" style="@style/Ctl" />
+                <Button android:id="@+id/torchBtn" style="@style/Ctl" />
+            </LinearLayout>
 
-            <TextView android:id="@+id/zoomLabel" style="@style/Lbl" android:text="Zoom" />
+            <TextView android:id="@+id/zoomLabel" style="@style/Lbl" android:layout_marginTop="4dp" android:text="Zoom" />
             <SeekBar
                 android:id="@+id/zoomSeek"
                 android:layout_width="match_parent"
@@ -99,79 +107,91 @@
                 <Button android:id="@+id/z20" style="@style/Ctl" android:text="20×" />
             </LinearLayout>
 
-            <TextView android:id="@+id/focusLabel" style="@style/Lbl" android:text="Focus" />
+            <TextView android:id="@+id/focusLabel" style="@style/Lbl" android:layout_marginTop="4dp" android:text="Focus" />
             <com.benchscope.FocusRingView
                 android:id="@+id/focusRing"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp" />
-            <androidx.appcompat.widget.SwitchCompat
-                android:id="@+id/peakSwitch"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:checked="true"
-                android:text="Focus peaking while turning ring"
-                android:textColor="#FFFFFF" />
+                android:layout_marginTop="4dp" />
 
-            <TextView android:id="@+id/evLabel" style="@style/Lbl" android:text="Exposure" />
+            <TextView android:id="@+id/evLabel" style="@style/Lbl" android:layout_marginTop="6dp" android:text="Exposure" />
             <SeekBar
                 android:id="@+id/evSeek"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content" />
-            <androidx.appcompat.widget.SwitchCompat
-                android:id="@+id/aeLockSwitch"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="Lock exposure"
-                android:textColor="#FFFFFF" />
 
-            <TextView style="@style/Lbl" android:text="View" />
-            <LinearLayout
+            <!-- ===== Less frequent settings (collapsed) ===== -->
+            <Button
+                android:id="@+id/moreBtn"
+                style="@style/Ctl"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal">
-                <Button android:id="@+id/torchBtn" style="@style/Ctl" />
-            </LinearLayout>
-            <TextView android:id="@+id/torchLabel" style="@style/Lbl" android:text="Light brightness" />
-            <SeekBar
-                android:id="@+id/torchSeek"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content" />
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal">
-                <Button android:id="@+id/freezeBtn" style="@style/Ctl" />
-                <Button android:id="@+id/snapBtn" style="@style/Ctl" android:text="Snapshot" />
-            </LinearLayout>
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal">
-                <Button android:id="@+id/recordBtn" style="@style/Ctl" />
-                <Button android:id="@+id/fpsBtn" style="@style/Ctl" />
-            </LinearLayout>
+                android:layout_weight="0"
+                android:layout_marginTop="6dp"
+                android:text="More settings ▾" />
 
-            <TextView style="@style/Lbl" android:text="External monitor" />
-            <androidx.appcompat.widget.SwitchCompat
-                android:id="@+id/monitorSwitch"
+            <LinearLayout
+                android:id="@+id/moreSection"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:checked="true"
-                android:text="Send feed to HDMI monitor"
-                android:textColor="#FFFFFF" />
-            <androidx.appcompat.widget.SwitchCompat
-                android:id="@+id/hudSwitch"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:checked="true"
-                android:text="Show info on monitor"
-                android:textColor="#FFFFFF" />
-            <TextView
-                android:id="@+id/statusText"
-                style="@style/Lbl"
-                android:textColor="#9E9E9E"
-                android:textSize="11sp" />
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView style="@style/Lbl" android:text="Lens" />
+                <Spinner
+                    android:id="@+id/lensSpinner"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content" />
+
+                <TextView android:id="@+id/torchLabel" style="@style/Lbl" android:text="Light brightness" />
+                <SeekBar
+                    android:id="@+id/torchSeek"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content" />
+
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/aeLockSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="Lock exposure"
+                    android:textColor="#FFFFFF" />
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/peakSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:text="Focus peaking while turning ring"
+                    android:textColor="#FFFFFF" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:orientation="horizontal">
+                    <Button android:id="@+id/fpsBtn" style="@style/Ctl" />
+                </LinearLayout>
+
+                <TextView style="@style/Lbl" android:text="External monitor" />
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/monitorSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:text="Send feed to HDMI monitor"
+                    android:textColor="#FFFFFF" />
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/hudSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:text="Show info on monitor"
+                    android:textColor="#FFFFFF" />
+                <TextView
+                    android:id="@+id/statusText"
+                    style="@style/Lbl"
+                    android:textColor="#9E9E9E"
+                    android:textSize="11sp" />
+            </LinearLayout>
         </LinearLayout>
     </ScrollView>
 </LinearLayout>

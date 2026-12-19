@@ -975,6 +975,18 @@ class MainActivity : AppCompatActivity() {
         freezeBtn.setOnClickListener { toggleFreeze() }
         findViewById<Button>(R.id.snapBtn).setOnClickListener { snapshot() }
         recordBtn.setOnClickListener { toggleRecording() }
+        val moreBtn = findViewById<Button>(R.id.moreBtn)
+        val moreSection = findViewById<View>(R.id.moreSection)
+        fun showMore(open: Boolean) {
+            moreSection.visibility = if (open) View.VISIBLE else View.GONE
+            moreBtn.text = if (open) "Fewer settings ▴" else "More settings ▾"
+        }
+        showMore(prefs.getBoolean("moreOpen", false))
+        moreBtn.setOnClickListener {
+            val open = moreSection.visibility != View.VISIBLE
+            showMore(open)
+            prefs.edit().putBoolean("moreOpen", open).apply()
+        }
         fpsBtn.setOnClickListener {
             targetFps = if (targetFps == 60) 30 else 60
             lenses.getOrNull(selectedLens)?.let { chooseFpsRange(it.cameraId, announce = true) }
@@ -987,10 +999,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshButtons() {
-        torchBtn.text = if (torch) "Light: ON" else "Light: off"
+        torchBtn.text = if (torch) "💡 On" else "💡 Off"
         freezeBtn.text = if (frozen) "▶ Live" else "❚❚ Freeze"
         recordBtn.text = if (recording != null)
-            "■ Stop %d:%02d".format(recSeconds / 60, recSeconds % 60) else "● Record"
+            "■ %d:%02d".format(recSeconds / 60, recSeconds % 60) else "● Rec"
         val actual = fpsRange?.upper
         fpsBtn.text = if (actual != null && actual != targetFps) "FPS: $actual (asked $targetFps)" else "FPS: $targetFps"
     }
