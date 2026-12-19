@@ -179,6 +179,9 @@ class MainActivity : AppCompatActivity() {
     private var manualFocus = false
     private var focusDiopters = 0f
     private var minFocusDiopters = 0f
+    // Manual focus is a fine-adjust window around where autofocus last landed.
+    private var mfLo = 0f
+    private var mfHi = 0f
     private var aeLock = false
     private var torch = false
     private var torchLevel = 0
@@ -446,6 +449,7 @@ class MainActivity : AppCompatActivity() {
         camera = null
         activePhysicalId = null
         focusNowDiopters = -1f
+        mfLo = 0f; mfHi = 0f
 
         val targetRotation = previewView.display?.rotation ?: Surface.ROTATION_90
         val pres = presentation
@@ -682,9 +686,29 @@ class MainActivity : AppCompatActivity() {
         if (!adjustable) manualFocus = false
         mfSwitch.isChecked = manualFocus
         focusSeek.isEnabled = manualFocus
-        focusDiopters = focusDiopters.coerceIn(0f, minFocusDiopters)
-        focusSeek.progress = if (adjustable) (focusDiopters / minFocusDiopters * 1000f).roundToInt() else 0
+        if (mfHi <= mfLo || mfHi > minFocusDiopters) { mfLo = 0f; mfHi = minFocusDiopters }
+        focusDiopters = focusDiopters.coerceIn(mfLo, mfHi)
+        focusSeek.progress = if (adjustable && mfHi > mfLo)
+            ((focusDiopters - mfLo) / (mfHi - mfLo) * 1000f).roundToInt() else 0
         updateFocusLabel()
+    }
+
+    /**
+     * Start manual focus exactly where autofocus landed, with the slider covering only a narrow
+     * window around it (≈ ±4 mm at 13 cm) — at high zoom the sharp zone is a fraction of a mm deep.
+     */
+    private fun seedManualFocus() {
+        val base = if (focusNowDiopters > 0.01f) focusNowDiopters.coerceAtMost(minFocusDiopters)
+            else minFocusDiopters * 0.5f
+        val span = (base * 0.03f).coerceAtLeast(0.05f)
+        mfLo = (base - span).coerceAtLeast(0f)
+        mfHi = (base + span).coerceAtMost(minFocusDiopters)
+        focusDiopters = base
+    }
+
+    private fun fmtMm(diopters: Float): String {
+        val mm = 1000f / diopters
+        return if (mm >= 1000f) "%.0f mm".format(mm) else "%.1f mm".format(mm)
     }
 
     private fun updateFocusLabel() {
@@ -693,7 +717,7 @@ class MainActivity : AppCompatActivity() {
             !manualFocus -> "Focus: auto — tap image to focus & lock" +
                 "\nclosest ≈ ${(100f / minFocusDiopters).roundToInt()} cm"
             focusDiopters < 0.01f -> "Focus: manual · ∞"
-            else -> "Focus: manual · ≈ ${(100f / focusDiopters).roundToInt()} cm"
+            else -> "Focus: manual · ≈ ${fmtMm(focusDiopters)}  (fine-adjust)"
         }
     }
 
@@ -823,8 +847,8 @@ class MainActivity : AppCompatActivity() {
         mfSwitch.setOnClickListener {
             manualFocus = mfSwitch.isChecked
             if (manualFocus) {
+                seedManualFocus()
                 camera?.cameraControl?.cancelFocusAndMetering()
-                if (focusDiopters <= 0f) focusDiopters = minFocusDiopters * 0.3f
             }
             setupFocusUi()
             applyCaptureOptions()
@@ -832,7 +856,7 @@ class MainActivity : AppCompatActivity() {
         focusSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
                 if (!fromUser) return
-                focusDiopters = minFocusDiopters * p / 1000f
+                focusDiopters = mfLo + (mfHi - mfLo) * p / 1000f
                 updateFocusLabel()
                 applyCaptureOptions()
             }
@@ -1084,7 +1108,7 @@ class MainActivity : AppCompatActivity() {
         val parts = mutableListOf("%.1f×".format(z))
         lenses.getOrNull(selectedLens)?.let { parts += it.short }
         parts += when {
-            manualFocus && focusDiopters >= 0.01f -> "MF ${(100f / focusDiopters).roundToInt()} cm"
+            manualFocus && focusDiopters >= 0.01f -> "MF ${fmtMm(focusDiopters)}"
             manualFocus -> "MF ∞"
             else -> "AF"
         }
