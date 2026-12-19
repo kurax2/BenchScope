@@ -56,6 +56,7 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.MeteringPoint
 import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.UseCase
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -81,6 +82,7 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.min
@@ -111,8 +113,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var zoomLabel: TextView
     private lateinit var zoomSeek: SeekBar
     private lateinit var focusLabel: TextView
-    private lateinit var mfSwitch: SwitchCompat
-    private lateinit var focusSeek: SeekBar
+    private lateinit var focusRing: FocusRingView
+    private lateinit var peakSwitch: SwitchCompat
+    private lateinit var peakView: ImageView
     private lateinit var evLabel: TextView
     private lateinit var evSeek: SeekBar
     private lateinit var aeLockSwitch: SwitchCompat
@@ -180,8 +183,10 @@ class MainActivity : AppCompatActivity() {
     private var focusDiopters = 0f
     private var minFocusDiopters = 0f
     // Manual focus is a fine-adjust window around where autofocus last landed.
-    private var mfLo = 0f
-    private var mfHi = 0f
+    private var ringSpan = 0.3f      // diopters per full-width drag of the focus ring
+    private var peakUntil = 0L
+    private var peakRunning = false
+    private var peakBusy = false
     private var aeLock = false
     private var torch = true   // light on at start-up
     private var torchLevel = 0
@@ -257,6 +262,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         displayManager.unregisterDisplayListener(displayListener)
         uiHandler.removeCallbacks(fpsTicker)
+        clearPeaking()
         stopRecording()
         closePresentation()
         savePrefs()
@@ -280,8 +286,9 @@ class MainActivity : AppCompatActivity() {
         zoomLabel = findViewById(R.id.zoomLabel)
         zoomSeek = findViewById(R.id.zoomSeek)
         focusLabel = findViewById(R.id.focusLabel)
-        mfSwitch = findViewById(R.id.mfSwitch)
-        focusSeek = findViewById(R.id.focusSeek)
+        focusRing = findViewById(R.id.focusRing)
+        peakSwitch = findViewById(R.id.peakSwitch)
+        peakView = findViewById(R.id.peakView)
         evLabel = findViewById(R.id.evLabel)
         evSeek = findViewById(R.id.evSeek)
         aeLockSwitch = findViewById(R.id.aeLockSwitch)
@@ -300,7 +307,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadPrefs() {
         selectedLens = prefs.getInt("lens", 0)
-        focusDiopters = prefs.getFloat("focus", 0f)
+        peakSwitch.isChecked = prefs.getBoolean("peaking", true)
         torchLevel = prefs.getInt("torchLevel", 0)
         targetFps = prefs.getInt("fps", 60)
         monitorSwitch.isChecked = prefs.getBoolean("monitor", true)
@@ -310,7 +317,7 @@ class MainActivity : AppCompatActivity() {
     private fun savePrefs() {
         prefs.edit()
             .putInt("lens", selectedLens)
-            .putFloat("focus", focusDiopters)
+            .putBoolean("peaking", peakSwitch.isChecked)
             .putInt("torchLevel", torchLevel)
             .putInt("fps", targetFps)
             .putFloat("zoom", camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: 5f)
@@ -421,7 +428,7 @@ class MainActivity : AppCompatActivity() {
             better != null && pinned == null -> {
                 val needCm = (100f / better.minFocusDiopters).roundToInt() + 3
                 "Sharper: raise phone to ≥ $needCm cm so it can use the ${fmtMag(better.mag)} lens" +
-                    (if (manualFocus) " (use tap-focus — manual focus can block the switch)" else "")
+                    (if (manualFocus) " (tap the image to return to AF — fine-tuned focus can block the switch)" else "")
             }
             digital >= 4f -> "Mostly digital zoom (%.0f×) — expect softness".format(digital)
             else -> ""
@@ -441,7 +448,7 @@ class MainActivity : AppCompatActivity() {
         camera = null
         activePhysicalId = null
         focusNowDiopters = -1f
-        mfLo = 0f; mfHi = 0f
+        manualFocus = false
 
         val targetRotation = phoneRotation()
         val pres = presentation
@@ -538,6 +545,7 @@ class MainActivity : AppCompatActivity() {
         setupFocusUi()
         applyCaptureOptions()
         if (torch) cam.cameraControl.enableTorch(true)
+        uiHandler.postDelayed({ autoFocusCenter() }, 800)
 
         val res = prev.resolutionInfo?.resolution
         val resText = if (res != null) "${maxOf(res.width, res.height)}×${minOf(res.width, res.height)}" else "?"
@@ -673,29 +681,120 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupFocusUi() {
-        val adjustable = minFocusDiopters > 0f
-        mfSwitch.isEnabled = adjustable
-        if (!adjustable) manualFocus = false
-        mfSwitch.isChecked = manualFocus
-        focusSeek.isEnabled = manualFocus
-        if (mfHi <= mfLo || mfHi > minFocusDiopters) { mfLo = 0f; mfHi = minFocusDiopters }
-        focusDiopters = focusDiopters.coerceIn(mfLo, mfHi)
-        focusSeek.progress = if (adjustable && mfHi > mfLo)
-            ((focusDiopters - mfLo) / (mfHi - mfLo) * 1000f).roundToInt() else 0
+        focusRing.isEnabled = minFocusDiopters > 0f
+        focusRing.alpha = if (focusRing.isEnabled) 1f else 0.4f
         updateFocusLabel()
     }
 
-    /**
-     * Start manual focus exactly where autofocus landed, with the slider covering only a narrow
-     * window around it (≈ ±4 mm at 13 cm) — at high zoom the sharp zone is a fraction of a mm deep.
-     */
-    private fun seedManualFocus() {
-        val base = if (focusNowDiopters > 0.01f) focusNowDiopters.coerceAtMost(minFocusDiopters)
-            else minFocusDiopters * 0.5f
-        val span = (base * 0.03f).coerceAtLeast(0.05f)
-        mfLo = (base - span).coerceAtLeast(0f)
-        mfHi = (base + span).coerceAtMost(minFocusDiopters)
-        focusDiopters = base
+    /** Autofocus once and hold it (single-shot AF, like a mirrorless camera's AF-S). */
+    private fun autoFocusAt(point: MeteringPoint) {
+        if (manualFocus) { manualFocus = false; applyCaptureOptions() }
+        focusAt(point)
+        updateFocusLabel()
+    }
+
+    private fun autoFocusCenter() {
+        if (manualFocus || camera == null) return
+        focusAt(SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(0.5f, 0.5f))
+    }
+
+    /** First touch of the ring: take over from AF exactly where it landed (DMF). */
+    private fun beginRingFocus() {
+        if (minFocusDiopters <= 0f) return
+        if (!manualFocus) {
+            focusDiopters = if (focusNowDiopters > 0.01f) focusNowDiopters.coerceAtMost(minFocusDiopters)
+                else minFocusDiopters * 0.5f
+            manualFocus = true
+        }
+        // One full-width drag ≈ ±3 % of the distance (≈ ±4 mm at 13 cm): fine enough for 10× zoom.
+        ringSpan = (focusDiopters * 0.06f).coerceAtLeast(0.1f)
+        applyCaptureOptions()
+        pokePeaking()
+    }
+
+    private fun ringMoved(fraction: Float) {
+        if (!manualFocus) return
+        focusDiopters = (focusDiopters + fraction * ringSpan).coerceIn(0f, minFocusDiopters)
+        updateFocusLabel()
+        applyCaptureOptions()
+        pokePeaking()
+    }
+
+    // ---- focus peaking: red highlights on in-focus edges while the ring is used ----
+
+    private fun pokePeaking() {
+        if (!peakSwitch.isChecked) return
+        peakUntil = SystemClock.uptimeMillis() + 1500
+        if (!peakRunning) { peakRunning = true; uiHandler.post(peakTick) }
+    }
+
+    private val peakTick: Runnable = object : Runnable {
+        override fun run() {
+            if (!peakSwitch.isChecked || frozen || SystemClock.uptimeMillis() > peakUntil) {
+                clearPeaking(); return
+            }
+            if (!peakBusy) {
+                val pres = presentation
+                val pv = pres?.previewView ?: previewView
+                val target = pres?.peakView ?: peakView
+                val src = pv.bitmap
+                if (src != null) {
+                    peakBusy = true
+                    analysisExecutor.execute {
+                        val out = try { computePeaking(src) } catch (e: Exception) { null }
+                        runOnUiThread {
+                            peakBusy = false
+                            if (out != null && peakRunning) {
+                                target.setImageBitmap(out)
+                                target.visibility = View.VISIBLE
+                            }
+                        }
+                    }
+                }
+            }
+            uiHandler.postDelayed(this, 90)
+        }
+    }
+
+    private fun clearPeaking() {
+        peakRunning = false
+        uiHandler.removeCallbacks(peakTick)
+        for (v in listOfNotNull(peakView, presentation?.peakView)) {
+            v.visibility = View.GONE
+            v.setImageDrawable(null)
+        }
+    }
+
+    /** Marks the strongest ~7 % of edges in red. Runs on a background thread. */
+    private fun computePeaking(src: Bitmap): Bitmap {
+        val w = 480
+        val h = (src.height * w / src.width).coerceAtLeast(3)
+        val small = Bitmap.createScaledBitmap(src, w, h, true)
+        val px = IntArray(w * h)
+        small.getPixels(px, 0, w, 0, 0, w, h)
+        val lum = IntArray(w * h)
+        for (i in px.indices) {
+            val c = px[i]
+            lum[i] = (((c shr 16) and 255) * 77 + ((c shr 8) and 255) * 150 + (c and 255) * 29) shr 8
+        }
+        val g = IntArray(w * h)
+        val hist = IntArray(511)
+        for (y in 1 until h - 1) {
+            for (x in 1 until w - 1) {
+                val i = y * w + x
+                val m = abs(lum[i + 1] - lum[i - 1]) + abs(lum[i + w] - lum[i - w])
+                g[i] = m
+                hist[m.coerceAtMost(510)]++
+            }
+        }
+        val wanted = (w * h * 0.07f).toInt()
+        var acc = 0
+        var thr = 510
+        while (thr > 0 && acc + hist[thr] < wanted) { acc += hist[thr]; thr-- }
+        thr = thr.coerceAtLeast(40)
+        val red = 0xFFFF2D2D.toInt()
+        val out = IntArray(w * h) { if (g[it] >= thr) red else 0 }
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
     }
 
     private fun fmtMm(diopters: Float): String {
@@ -706,10 +805,11 @@ class MainActivity : AppCompatActivity() {
     private fun updateFocusLabel() {
         focusLabel.text = when {
             minFocusDiopters <= 0f -> "Focus: fixed-focus lens"
-            !manualFocus -> "Focus: auto — tap image to focus & lock" +
-                "\nclosest ≈ ${(100f / minFocusDiopters).roundToInt()} cm"
-            focusDiopters < 0.01f -> "Focus: manual · ∞"
-            else -> "Focus: manual · ≈ ${fmtMm(focusDiopters)}  (fine-adjust)"
+            !manualFocus -> "Focus: AF locked" +
+                (if (focusNowDiopters > 0.01f) " · ≈ ${fmtMm(focusNowDiopters)}" else "") +
+                "\nTap image to refocus · drag ring to fine-tune"
+            focusDiopters < 0.01f -> "Focus: fine-tuned · ∞\nTap image to return to AF"
+            else -> "Focus: fine-tuned · ≈ ${fmtMm(focusDiopters)}\nTap image to return to AF"
         }
     }
 
@@ -783,7 +883,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun onStageTap(x: Float, y: Float) {
         if (frozen || camera == null) return
-        if (manualFocus) { toast("Manual focus is on — turn it off to tap-focus"); return }
         val pres = presentation
         if (pres != null) {
             val pv = pres.previewView
@@ -796,10 +895,10 @@ class MainActivity : AppCompatActivity() {
             val dst = fitRect(pv.width.toFloat(), pv.height.toFloat(), lastThumbAspect)
             val px = dst.left + u * dst.width()
             val py = dst.top + v * dst.height()
-            focusAt(pv.meteringPointFactory.createPoint(px, py))
+            autoFocusAt(pv.meteringPointFactory.createPoint(px, py))
             pres.overlay.showFocusRing(px, py)
         } else {
-            focusAt(previewView.meteringPointFactory.createPoint(x, y))
+            autoFocusAt(previewView.meteringPointFactory.createPoint(x, y))
         }
         overlay.showFocusRing(x, y)
     }
@@ -836,30 +935,10 @@ class MainActivity : AppCompatActivity() {
         })
         zoomButtons.forEach { (id, r) -> findViewById<Button>(id).setOnClickListener { setZoom(r) } }
 
-        mfSwitch.setOnClickListener {
-            manualFocus = mfSwitch.isChecked
-            if (manualFocus) {
-                seedManualFocus()
-                camera?.cameraControl?.cancelFocusAndMetering()
-            }
-            setupFocusUi()
-            applyCaptureOptions()
-        }
-        focusSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                if (!fromUser) return
-                focusDiopters = mfLo + (mfHi - mfLo) * p / 1000f
-                updateFocusLabel()
-                applyCaptureOptions()
-            }
-            override fun onStartTrackingTouch(s: SeekBar?) = Unit
-            override fun onStopTrackingTouch(s: SeekBar?) = Unit
-        })
-        findViewById<Button>(R.id.afResume).setOnClickListener {
-            if (manualFocus) { manualFocus = false; setupFocusUi(); applyCaptureOptions() }
-            camera?.cameraControl?.cancelFocusAndMetering()
-            toast("Continuous autofocus")
-        }
+        focusRing.onStart = { beginRingFocus() }
+        focusRing.onDelta = { f -> ringMoved(f) }
+        focusRing.onEnd = { pokePeaking() }
+        peakSwitch.setOnClickListener { if (!peakSwitch.isChecked) clearPeaking() }
 
         evSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
@@ -1128,7 +1207,7 @@ class MainActivity : AppCompatActivity() {
         parts += when {
             manualFocus && focusDiopters >= 0.01f -> "MF ${fmtMm(focusDiopters)}"
             manualFocus -> "MF ∞"
-            else -> "AF"
+            else -> "AF-L"
         }
         if (aeLock) parts += "AE-L"
         if (lensLine.isNotEmpty()) parts += lensLine

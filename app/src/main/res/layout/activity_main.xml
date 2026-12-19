@@ -32,6 +32,13 @@
                 android:visibility="gone" />
 
             <ImageView
+                android:id="@+id/peakView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:scaleType="fitXY"
+                android:visibility="gone" />
+
+            <ImageView
                 android:id="@+id/freezeView"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
@@ -93,23 +100,18 @@
             </LinearLayout>
 
             <TextView android:id="@+id/focusLabel" style="@style/Lbl" android:text="Focus" />
+            <com.benchscope.FocusRingView
+                android:id="@+id/focusRing"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp" />
             <androidx.appcompat.widget.SwitchCompat
-                android:id="@+id/mfSwitch"
+                android:id="@+id/peakSwitch"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Manual focus"
+                android:checked="true"
+                android:text="Focus peaking while turning ring"
                 android:textColor="#FFFFFF" />
-            <SeekBar
-                android:id="@+id/focusSeek"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:max="1000" />
-            <Button
-                android:id="@+id/afResume"
-                style="@style/Ctl"
-                android:layout_width="match_parent"
-                android:layout_weight="0"
-                android:text="Unlock focus (continuous AF)" />
 
             <TextView android:id="@+id/evLabel" style="@style/Lbl" android:text="Exposure" />
             <SeekBar
