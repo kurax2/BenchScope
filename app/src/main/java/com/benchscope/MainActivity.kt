@@ -183,7 +183,7 @@ class MainActivity : AppCompatActivity() {
     private var mfLo = 0f
     private var mfHi = 0f
     private var aeLock = false
-    private var torch = false
+    private var torch = true   // light on at start-up
     private var torchLevel = 0
     private var torchMax = 0
     private var torchDefault = 0

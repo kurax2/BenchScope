@@ -6,7 +6,7 @@
     android:background="#000000"
     android:orientation="horizontal">
 
-    <!-- Image area. Everything inside "stage" is rotated/mirrored together. -->
+    <!-- Image area. -->
     <FrameLayout
         android:id="@+id/stageHolder"
         android:layout_width="0dp"
