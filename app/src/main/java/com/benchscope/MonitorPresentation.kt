@@ -21,6 +21,7 @@ class MonitorPresentation(outer: Context, display: Display) : Presentation(outer
     lateinit var stage: FrameLayout
     lateinit var previewView: PreviewView
     lateinit var freezeView: ImageView
+    lateinit var peakView: ImageView
     lateinit var overlay: OverlayView
     lateinit var hud: TextView
 
@@ -31,6 +32,7 @@ class MonitorPresentation(outer: Context, display: Display) : Presentation(outer
         stage = findViewById(R.id.stage)
         previewView = findViewById(R.id.previewView)
         freezeView = findViewById(R.id.freezeView)
+        peakView = findViewById(R.id.peakView)
         overlay = findViewById(R.id.overlay)
         hud = findViewById(R.id.hud)
         // TextureView mode so freeze-frame grabs work.
