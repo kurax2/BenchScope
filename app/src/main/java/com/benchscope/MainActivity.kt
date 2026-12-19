@@ -3,6 +3,7 @@ package com.benchscope
 import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.RectF
@@ -33,6 +34,7 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
@@ -117,8 +119,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var torchBtn: Button
     private lateinit var torchLabel: TextView
     private lateinit var torchSeek: SeekBar
-    private lateinit var rotateBtn: Button
-    private lateinit var mirrorBtn: Button
     private lateinit var freezeBtn: Button
     private lateinit var recordBtn: Button
     private lateinit var fpsBtn: Button
@@ -187,8 +187,6 @@ class MainActivity : AppCompatActivity() {
     private var torchLevel = 0
     private var torchMax = 0
     private var torchDefault = 0
-    private var rotation = 0          // 0, 90, 180, 270
-    private var mirrored = false
     private var frozen = false
     private var lastThumbAspect = 16f / 9f
     @Volatile private var lastThumbAt = 0L
@@ -214,6 +212,7 @@ class MainActivity : AppCompatActivity() {
         displayManager = getSystemService(DisplayManager::class.java)
 
         bindViews()
+        applyOrientationLayout()
         loadPrefs()
         wireControls()
         refreshButtons()
@@ -289,8 +288,6 @@ class MainActivity : AppCompatActivity() {
         torchBtn = findViewById(R.id.torchBtn)
         torchLabel = findViewById(R.id.torchLabel)
         torchSeek = findViewById(R.id.torchSeek)
-        rotateBtn = findViewById(R.id.rotateBtn)
-        mirrorBtn = findViewById(R.id.mirrorBtn)
         freezeBtn = findViewById(R.id.freezeBtn)
         recordBtn = findViewById(R.id.recordBtn)
         fpsBtn = findViewById(R.id.fpsBtn)
@@ -299,13 +296,10 @@ class MainActivity : AppCompatActivity() {
 
         previewView.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
-        stage.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyTransforms() }
     }
 
     private fun loadPrefs() {
         selectedLens = prefs.getInt("lens", 0)
-        rotation = prefs.getInt("rotation", 0)
-        mirrored = prefs.getBoolean("mirror", false)
         focusDiopters = prefs.getFloat("focus", 0f)
         torchLevel = prefs.getInt("torchLevel", 0)
         targetFps = prefs.getInt("fps", 60)
@@ -316,8 +310,6 @@ class MainActivity : AppCompatActivity() {
     private fun savePrefs() {
         prefs.edit()
             .putInt("lens", selectedLens)
-            .putInt("rotation", rotation)
-            .putBoolean("mirror", mirrored)
             .putFloat("focus", focusDiopters)
             .putInt("torchLevel", torchLevel)
             .putInt("fps", targetFps)
@@ -451,7 +443,7 @@ class MainActivity : AppCompatActivity() {
         focusNowDiopters = -1f
         mfLo = 0f; mfHi = 0f
 
-        val targetRotation = previewView.display?.rotation ?: Surface.ROTATION_90
+        val targetRotation = phoneRotation()
         val pres = presentation
         val want4k = (pres?.display?.mode?.physicalWidth ?: 0) >= 3840
 
@@ -469,7 +461,7 @@ class MainActivity : AppCompatActivity() {
                 ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
             ).build()
 
-        val pb = Preview.Builder().setResolutionSelector(previewSel).setTargetRotation(targetRotation)
+        val pb = Preview.Builder().setResolutionSelector(previewSel).setTargetRotation(previewRotation())
         Camera2Interop.Extender(pb).setSessionCaptureCallback(frameCounter)
         val cb = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
@@ -901,8 +893,6 @@ class MainActivity : AppCompatActivity() {
             updateTorchLabel()
             refreshButtons()
         }
-        rotateBtn.setOnClickListener { rotation = (rotation + 90) % 360; applyTransforms(); refreshButtons() }
-        mirrorBtn.setOnClickListener { mirrored = !mirrored; applyTransforms(); refreshButtons() }
         freezeBtn.setOnClickListener { toggleFreeze() }
         findViewById<Button>(R.id.snapBtn).setOnClickListener { snapshot() }
         recordBtn.setOnClickListener { toggleRecording() }
@@ -919,8 +909,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshButtons() {
         torchBtn.text = if (torch) "Light: ON" else "Light: off"
-        rotateBtn.text = "Rotate: $rotation°"
-        mirrorBtn.text = if (mirrored) "Mirror: ON" else "Mirror: off"
         freezeBtn.text = if (frozen) "▶ Live" else "❚❚ Freeze"
         recordBtn.text = if (recording != null)
             "■ Stop %d:%02d".format(recSeconds / 60, recSeconds % 60) else "● Record"
@@ -928,20 +916,50 @@ class MainActivity : AppCompatActivity() {
         fpsBtn.text = if (actual != null && actual != targetFps) "FPS: $actual (asked $targetFps)" else "FPS: $targetFps"
     }
 
-    /** Rotation/mirror applied to the phone stage and the monitor stage together. */
-    private fun applyTransforms() {
-        applyStageTransform(stage)
-        presentation?.let { applyStageTransform(it.stage) }
+    // ---- follow the phone's orientation (respects the auto-rotate setting) ----
+
+    private fun phoneRotation(): Int = previewView.display?.rotation ?: Surface.ROTATION_90
+
+    /** The monitor always gets a landscape feed, however the phone is turned. */
+    private fun previewRotation(): Int = if (presentation != null) Surface.ROTATION_90 else phoneRotation()
+
+    private var lastRotation = -1
+
+    private fun onPhoneRotated() {
+        val r = phoneRotation()
+        if (r == lastRotation) return
+        lastRotation = r
+        preview?.setTargetRotation(previewRotation())
+        capture?.setTargetRotation(r)
+        analysis?.setTargetRotation(r)
+        if (recording == null) videoCapture?.setTargetRotation(r)
+        applyOrientationLayout()
     }
 
-    private fun applyStageTransform(v: View) {
-        v.rotation = rotation.toFloat()
-        val fit = if (rotation % 180 != 0 && v.width > 0 && v.height > 0) {
-            val w = v.width.toFloat(); val h = v.height.toFloat()
-            min(w / h, h / w)
-        } else 1f
-        v.scaleX = fit * (if (mirrored) -1f else 1f)
-        v.scaleY = fit
+    /** Side panel in landscape; controls below the image in portrait. */
+    private fun applyOrientationLayout() {
+        val root = findViewById<LinearLayout>(R.id.root)
+        val holder = findViewById<View>(R.id.stageHolder)
+        val panel = findViewById<View>(R.id.panel)
+        val portrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+        if (portrait) {
+            root.orientation = LinearLayout.VERTICAL
+            holder.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.1f)
+            panel.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        } else {
+            root.orientation = LinearLayout.HORIZONTAL
+            holder.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            panel.layoutParams = LinearLayout.LayoutParams(
+                (300 * resources.displayMetrics.density).roundToInt(), LinearLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        lastRotation = -1
+        onPhoneRotated()
+        hideSystemBars()
     }
 
     private fun toggleFreeze() {
@@ -1057,7 +1075,9 @@ class MainActivity : AppCompatActivity() {
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) = updatePresentation()
         override fun onDisplayRemoved(id: Int) = updatePresentation()
-        override fun onDisplayChanged(id: Int) = updatePresentation()
+        override fun onDisplayChanged(id: Int) {
+            if (id == previewView.display?.displayId) onPhoneRotated() else updatePresentation()
+        }
     }
 
     private fun findExternalDisplay(): Display? {
@@ -1074,7 +1094,6 @@ class MainActivity : AppCompatActivity() {
         closePresentation()
         if (target != null) {
             val p = MonitorPresentation(this, target)
-            p.onLayout = { applyStageTransform(p.stage) }
             p.setOnDismissListener {
                 if (presentation === p) {
                     presentation = null
@@ -1092,7 +1111,6 @@ class MainActivity : AppCompatActivity() {
         if (frozen) toggleFreeze()
         if (cameraProvider != null && lenses.isNotEmpty()) bindCamera(resetZoom = false)
         else attachPreviewTarget()
-        applyTransforms()
         updateHud()
     }
 
