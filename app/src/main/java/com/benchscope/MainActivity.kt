@@ -10,6 +10,7 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.display.DisplayManager
 import android.os.Build
@@ -68,6 +69,10 @@ import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -78,6 +83,7 @@ import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 @OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : AppCompatActivity() {
@@ -111,7 +117,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var torchBtn: Button
     private lateinit var torchLabel: TextView
     private lateinit var torchSeek: SeekBar
-    private lateinit var overlayBtn: Button
     private lateinit var rotateBtn: Button
     private lateinit var mirrorBtn: Button
     private lateinit var freezeBtn: Button
@@ -140,11 +145,24 @@ class MainActivity : AppCompatActivity() {
     private val frameCounter = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
             session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult
-        ) { frameCount.incrementAndGet() }
+        ) {
+            frameCount.incrementAndGet()
+            result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let { activePhysicalId = it }
+            result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { focusNowDiopters = it }
+        }
     }
+
+    /** Magnification of each physical lens relative to the main (1×) lens, and its closest focus. */
+    data class LensMeta(val mag: Float, val minFocusDiopters: Float)
+    private val lensMeta = mutableMapOf<String, LensMeta>()
+    @Volatile private var activePhysicalId: String? = null
+    @Volatile private var focusNowDiopters = -1f
+    private var lensLine = ""
+    private var hint = ""
     private val fpsTicker = object : Runnable {
         override fun run() {
             measuredFps = frameCount.getAndSet(0)
+            updateLensAdvice()
             updateHud()
             uiHandler.postDelayed(this, 1000)
         }
@@ -189,6 +207,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        setupFullscreen()
         displayManager = getSystemService(DisplayManager::class.java)
 
         bindViews()
@@ -199,6 +218,30 @@ class MainActivity : AppCompatActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED
         ) startCamera() else permissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    /** Hide status/nav bars (Android 15+ draws apps edge-to-edge) and keep clear of the camera cutout. */
+    private fun setupFullscreen() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val root = findViewById<View>(R.id.root)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val i = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            v.setPadding(i.left, i.top, i.right, i.bottom)
+            insets
+        }
+        hideSystemBars()
+    }
+
+    private fun hideSystemBars() {
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
     }
 
     override fun onStart() {
@@ -243,7 +286,6 @@ class MainActivity : AppCompatActivity() {
         torchBtn = findViewById(R.id.torchBtn)
         torchLabel = findViewById(R.id.torchLabel)
         torchSeek = findViewById(R.id.torchSeek)
-        overlayBtn = findViewById(R.id.overlayBtn)
         rotateBtn = findViewById(R.id.rotateBtn)
         mirrorBtn = findViewById(R.id.mirrorBtn)
         freezeBtn = findViewById(R.id.freezeBtn)
@@ -261,7 +303,6 @@ class MainActivity : AppCompatActivity() {
         selectedLens = prefs.getInt("lens", 0)
         rotation = prefs.getInt("rotation", 0)
         mirrored = prefs.getBoolean("mirror", false)
-        overlay.mode = OverlayView.Mode.values()[prefs.getInt("overlay", 1).coerceIn(0, 2)]
         focusDiopters = prefs.getFloat("focus", 0f)
         torchLevel = prefs.getInt("torchLevel", 0)
         targetFps = prefs.getInt("fps", 60)
@@ -274,7 +315,6 @@ class MainActivity : AppCompatActivity() {
             .putInt("lens", selectedLens)
             .putInt("rotation", rotation)
             .putBoolean("mirror", mirrored)
-            .putInt("overlay", overlay.mode.ordinal)
             .putFloat("focus", focusDiopters)
             .putInt("torchLevel", torchLevel)
             .putInt("fps", targetFps)
@@ -323,17 +363,19 @@ class MainActivity : AppCompatActivity() {
             val ch = runCatching { cm.getCameraCharacteristics(id) }.getOrNull() ?: continue
             if (ch.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
             val minF = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-            out += LensOption("Auto · camera $id${closest(minF)}", "Auto", id, null, minF)
+            out += LensOption("Auto (switches lenses) · camera $id", "Auto", id, null, minF)
+            val mainEq = eqFocal(ch)
 
             val physical = ch.physicalCameraIds.mapNotNull { pid ->
                 runCatching { pid to cm.getCameraCharacteristics(pid) }.getOrNull()
             }.sortedBy { (_, pc) -> focal(pc) }
             for ((pid, pc) in physical) {
                 val pMin = pc.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-                val f = focal(pc)
+                val mag = if (mainEq > 0f) eqFocal(pc) / mainEq else 1f
+                lensMeta[pid] = LensMeta(mag, pMin)
                 out += LensOption(
-                    "Pin lens $pid · f %.1f mm%s".format(f, closest(pMin)),
-                    "Lens $pid", id, pid, pMin
+                    "Pin ${fmtMag(mag)} lens (id $pid)${closest(pMin)}",
+                    "${fmtMag(mag)} lens", id, pid, pMin
                 )
             }
         }
@@ -342,6 +384,54 @@ class MainActivity : AppCompatActivity() {
 
     private fun focal(ch: CameraCharacteristics): Float =
         ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
+
+    /** 35 mm-equivalent focal length, so lenses with different sensor sizes compare fairly. */
+    private fun eqFocal(ch: CameraCharacteristics): Float {
+        val f = focal(ch)
+        val s = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return f
+        val diag = sqrt(s.width * s.width + s.height * s.height)
+        return if (diag > 0f) f * 43.27f / diag else f
+    }
+
+    private fun fmtMag(m: Float): String =
+        if (m < 0.95f) "%.1f×".format(m) else "${m.roundToInt()}×"
+
+    /**
+     * Shows which physical lens is really in use and how much is digital crop, and tells the
+     * user when moving the phone would let the phone switch to a sharper (longer) lens.
+     */
+    private fun updateLensAdvice() {
+        val zoom = camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: run { lensLine = ""; hint = ""; return }
+        val pinned = lenses.getOrNull(selectedLens)?.physicalId
+        val activeId = pinned ?: activePhysicalId
+        val meta = activeId?.let { lensMeta[it] }
+        val distCm = if (focusNowDiopters > 0.01f) (100f / focusNowDiopters).roundToInt() else null
+
+        if (meta == null) {
+            lensLine = if (distCm != null) "subject ≈ $distCm cm" else ""
+            hint = ""
+            return
+        }
+        val digital = if (pinned != null) zoom else zoom / meta.mag
+        lensLine = "via ${fmtMag(meta.mag)} lens" +
+            (if (digital > 1.05f) " + %.1f× digital".format(digital) else " (optical)") +
+            (if (distCm != null) " · ≈ $distCm cm" else "")
+
+        // Longest lens that would still cover the requested zoom.
+        val totalMag = if (pinned != null) zoom * meta.mag else zoom
+        val better = lensMeta.values
+            .filter { it.mag > meta.mag + 0.2f && it.mag <= totalMag + 0.1f && it.minFocusDiopters > 0f }
+            .maxByOrNull { it.mag }
+        hint = when {
+            better != null && pinned == null -> {
+                val needCm = (100f / better.minFocusDiopters).roundToInt() + 3
+                "Sharper: raise phone to ≥ $needCm cm so it can use the ${fmtMag(better.mag)} lens" +
+                    (if (manualFocus) " (use tap-focus — manual focus can block the switch)" else "")
+            }
+            digital >= 4f -> "Mostly digital zoom (%.0f×) — expect softness".format(digital)
+            else -> ""
+        }
+    }
 
     private fun closest(diopters: Float) =
         if (diopters > 0f) " · closest ≈ ${(100f / diopters).roundToInt()} cm" else " · fixed focus"
@@ -354,6 +444,8 @@ class MainActivity : AppCompatActivity() {
         stopRecording()
         provider.unbindAll()
         camera = null
+        activePhysicalId = null
+        focusNowDiopters = -1f
 
         val targetRotation = previewView.display?.rotation ?: Surface.ROTATION_90
         val pres = presentation
@@ -785,12 +877,6 @@ class MainActivity : AppCompatActivity() {
             updateTorchLabel()
             refreshButtons()
         }
-        overlayBtn.setOnClickListener {
-            val next = OverlayView.Mode.values()[(overlay.mode.ordinal + 1) % 3]
-            overlay.mode = next
-            presentation?.overlay?.mode = next
-            refreshButtons()
-        }
         rotateBtn.setOnClickListener { rotation = (rotation + 90) % 360; applyTransforms(); refreshButtons() }
         mirrorBtn.setOnClickListener { mirrored = !mirrored; applyTransforms(); refreshButtons() }
         freezeBtn.setOnClickListener { toggleFreeze() }
@@ -809,7 +895,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshButtons() {
         torchBtn.text = if (torch) "Light: ON" else "Light: off"
-        overlayBtn.text = "Reticle: ${overlay.mode.label}"
         rotateBtn.text = "Rotate: $rotation°"
         mirrorBtn.text = if (mirrored) "Mirror: ON" else "Mirror: off"
         freezeBtn.text = if (frozen) "▶ Live" else "❚❚ Freeze"
@@ -976,7 +1061,6 @@ class MainActivity : AppCompatActivity() {
             try {
                 p.show()
                 presentation = p
-                p.overlay.mode = overlay.mode
             } catch (e: WindowManager.InvalidDisplayException) {
                 toast("Couldn't open the monitor display")
             }
@@ -1005,10 +1089,11 @@ class MainActivity : AppCompatActivity() {
             else -> "AF"
         }
         if (aeLock) parts += "AE-L"
+        if (lensLine.isNotEmpty()) parts += lensLine
         if (measuredFps > 0) parts += "$measuredFps fps"
         if (recording != null) parts += "● REC %d:%02d".format(recSeconds / 60, recSeconds % 60)
         if (frozen) parts += "FROZEN"
-        val hud = parts.joinToString("  ·  ")
+        val hud = parts.joinToString("  ·  ") + (if (hint.isNotEmpty()) "\n⚠ $hint" else "")
 
         val pres = presentation
         pres?.hud?.text = hud
