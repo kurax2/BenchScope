@@ -54,6 +54,10 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -144,6 +148,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        setupFullscreen()
         displayManager = getSystemService(DisplayManager::class.java)
 
         bindViews()
@@ -154,6 +159,30 @@ class MainActivity : AppCompatActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED
         ) startCamera() else permissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    /** Hide status/nav bars (Android 15 draws apps edge-to-edge) and keep clear of the camera cutout. */
+    private fun setupFullscreen() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val root = findViewById<View>(R.id.root)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val i = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            v.setPadding(i.left, i.top, i.right, i.bottom)
+            insets
+        }
+        hideSystemBars()
+    }
+
+    private fun hideSystemBars() {
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
     }
 
     override fun onStart() {
@@ -304,7 +333,7 @@ class MainActivity : AppCompatActivity() {
         val small = ResolutionSelector.Builder()
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
             .setResolutionStrategy(
-                ResolutionStrategy(Size(640, 360), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
             ).build()
 
         val pb = Preview.Builder().setResolutionSelector(wide).setTargetRotation(targetRotation)
@@ -414,6 +443,7 @@ class MainActivity : AppCompatActivity() {
         cam.cameraInfo.zoomState.observe(this) { zs ->
             zoomMin = zs.minZoomRatio
             zoomMax = zs.maxZoomRatio
+            updateZoomButtons()
             if (!zoomDragging) zoomSeek.progress = ratioToProgress(zs.zoomRatio)
             zoomLabel.text = "Zoom %.1f×  (range %.1f–%.0f×)".format(zs.zoomRatio, zs.minZoomRatio, zs.maxZoomRatio)
             updateHud()
@@ -422,6 +452,16 @@ class MainActivity : AppCompatActivity() {
             zoomMin = zs.minZoomRatio
             zoomMax = zs.maxZoomRatio
             cam.cameraControl.setZoomRatio(initial.coerceIn(zs.minZoomRatio, zs.maxZoomRatio))
+        }
+    }
+
+    private val zoomButtons = mapOf(R.id.z1 to 1f, R.id.z3 to 3f, R.id.z5 to 5f, R.id.z10 to 10f, R.id.z20 to 20f)
+
+    /** Only show quick-zoom buttons the current lens can actually reach. */
+    private fun updateZoomButtons() {
+        zoomButtons.forEach { (id, r) ->
+            findViewById<Button>(id).visibility =
+                if (r >= zoomMin - 0.01f && r <= zoomMax + 0.01f) View.VISIBLE else View.GONE
         }
     }
 
@@ -566,8 +606,7 @@ class MainActivity : AppCompatActivity() {
             override fun onStartTrackingTouch(s: SeekBar?) { zoomDragging = true }
             override fun onStopTrackingTouch(s: SeekBar?) { zoomDragging = false }
         })
-        mapOf(R.id.z1 to 1f, R.id.z3 to 3f, R.id.z5 to 5f, R.id.z10 to 10f, R.id.z20 to 20f)
-            .forEach { (id, r) -> findViewById<Button>(id).setOnClickListener { setZoom(r) } }
+        zoomButtons.forEach { (id, r) -> findViewById<Button>(id).setOnClickListener { setZoom(r) } }
 
         mfSwitch.setOnClickListener {
             manualFocus = mfSwitch.isChecked
